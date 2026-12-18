@@ -335,6 +335,7 @@ fn a_crashed_plugin_passes_audio_and_can_be_reloaded() {
         plugin_insert(TEST_GAIN, &[("0", -6.0206), ("1", 1.0)]),
     )]);
     engine.set_project(&crash).unwrap();
+    engine.seek_frames(0).unwrap();
     let events = render_until(&mut engine, &mut r, "dry after the crash", |b| {
         (b[500] - 0.5).abs() < 1e-6
     });
@@ -365,6 +366,9 @@ fn a_crashed_plugin_passes_audio_and_can_be_reloaded() {
     engine.set_project(&p).unwrap();
     engine.reload_plugin("g");
     wait_ready(&mut engine, &mut r, "g");
+    // Waiting rendered audio; on a slow machine the playhead can be past
+    // the 4 s clip by now.
+    engine.seek_frames(0).unwrap();
     render_until(&mut engine, &mut r, "-6 dB after reload", |b| {
         (b[500] - 0.25).abs() < 1e-3
     });
