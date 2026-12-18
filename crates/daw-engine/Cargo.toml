@@ -1,0 +1,23 @@
+[package]
+name = "daw-engine"
+description = "Real-time audio engine: decoding, transport, mixing and device output."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["device"]
+# Audio device output through cpal. Disable to build and test the engine on
+# machines without audio hardware or system audio headers.
+device = ["dep:cpal"]
+
+[dependencies]
+daw-model.workspace = true
+thiserror.workspace = true
+log.workspace = true
+serde.workspace = true
+symphonia = { version = "0.6", features = ["all"] }
+rtrb = "0.4"
+sha2 = "0.10"
+cpal = { version = "0.18", optional = true }
