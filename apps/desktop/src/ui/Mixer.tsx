@@ -136,10 +136,14 @@ function InsertList({
               onClick={() => onEdit(open ? null : { owner, insertId: id })}
               title={ins.plugin ? `${ins.plugin.name} by ${ins.plugin.vendor}` : "Edit"}
             >
-              {insertLabel(ins)}
+              <span className="insert-label">{insertLabel(ins)}</span>
               {ins.kind === PLUGIN_KIND && (() => {
                 const badge = statusBadge(plugins.status.get(id), frozen);
-                return badge ? <span className={`slot-badge ${badge}`}>{badge}</span> : null;
+                return badge ? (
+                  <span className={`slot-badge ${badge.kind}`} title={badge.title}>
+                    {badge.text}
+                  </span>
+                ) : null;
               })()}
             </button>
             <span className="insert-actions">
@@ -281,7 +285,11 @@ function Strip({
             title={instrumentRef ? `${instrumentRef.name} by ${instrumentRef.vendor}` : "Edit the instrument"}
           >
             {instrumentRef?.name ?? deviceSpec(track.instrument?.kind ?? "synth")?.label ?? "Instrument"}
-            {instrumentBadge && <span className={`slot-badge ${instrumentBadge}`}>{instrumentBadge}</span>}
+            {instrumentBadge && (
+              <span className={`slot-badge ${instrumentBadge.kind}`} title={instrumentBadge.title}>
+                {instrumentBadge.text}
+              </span>
+            )}
           </button>
           <select
             className="instrument-choice"

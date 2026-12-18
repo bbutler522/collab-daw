@@ -16,6 +16,9 @@ daw-plugin-ipc.workspace = true
 serde_json.workspace = true
 clap-sys = "0.6"
 libloading = "0.8"
+# Real-time scheduling for the audio thread (MMCSS on Windows, time
+# constraint policy on macOS). Without D-Bus, Linux keeps normal priority.
+audio_thread_priority = { version = "0.38", default-features = false }
 rtrb = "0.4"
 raw-window-handle = "0.6"
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11"] }

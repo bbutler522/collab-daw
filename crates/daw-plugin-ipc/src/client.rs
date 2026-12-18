@@ -285,13 +285,27 @@ impl RtPlugin {
     /// the input (silence for an instrument) and receive the output.
     ///
     /// Real-time safe: no allocation or locks; one `sem_post`, then a
-    /// bounded spin.
+    /// bounded spin (most of one block's duration).
     pub fn process(
         &self,
         left: &mut [f32],
         right: &mut [f32],
         events: &[ShmEvent],
         transport: &Transport,
+    ) -> RtOutcome {
+        self.process_by(left, right, events, transport, None)
+    }
+
+    /// Like [`RtPlugin::process`], but gives up at `deadline` if that comes
+    /// first. The engine passes one deadline for the whole audio callback,
+    /// so several slow plugins can't add up to a missed callback.
+    pub fn process_by(
+        &self,
+        left: &mut [f32],
+        right: &mut [f32],
+        events: &[ShmEvent],
+        transport: &Transport,
+        deadline: Option<Instant>,
     ) -> RtOutcome {
         if self.is_dead() {
             return RtOutcome::Dead;
@@ -337,8 +351,9 @@ impl RtPlugin {
             self.wait_for(seq)
         } else {
             let rate = self.shared.sample_rate.load(Ordering::Relaxed).max(1);
-            let budget = Duration::from_secs_f64(frames as f64 / f64::from(rate) * REALTIME_BUDGET);
-            self.spin_until(seq, budget)
+            let own = Instant::now()
+                + Duration::from_secs_f64(frames as f64 / f64::from(rate) * REALTIME_BUDGET);
+            self.spin_until(seq, deadline.map_or(own, |d| d.min(own)))
         };
         if !done {
             if self.is_dead() {
@@ -357,16 +372,15 @@ impl RtPlugin {
         RtOutcome::Processed
     }
 
-    fn spin_until(&self, seq: u32, budget: Duration) -> bool {
+    fn spin_until(&self, seq: u32, deadline: Instant) -> bool {
         let header = self.shared.map.header();
-        let start = Instant::now();
         let mut spins = 0u32;
         loop {
             if header.response.load(Ordering::Acquire) == seq {
                 return true;
             }
             spins = spins.wrapping_add(1);
-            if spins.is_multiple_of(64) && (start.elapsed() > budget || self.is_dead()) {
+            if spins.is_multiple_of(64) && (Instant::now() > deadline || self.is_dead()) {
                 return false;
             }
             std::hint::spin_loop();

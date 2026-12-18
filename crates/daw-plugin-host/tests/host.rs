@@ -314,3 +314,41 @@ fn editor_opens_in_a_window_and_reports_edits() {
     assert!(matches!(reply, Reply::Editor { opened: true }), "{reply:?}");
     h.shutdown(Duration::from_secs(5));
 }
+
+/// Measures the app-to-host round trip at real-time block sizes. Run it on
+/// the machines you care about:
+/// `cargo test --release -p daw-plugin-host --test host round_trip -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn round_trip_latency() {
+    let (h, _rx) = start(TEST_GAIN);
+    let rt = h.rt(false);
+    let t = Transport::default();
+    for frames in [64usize, 128, 256, 512] {
+        let (mut l, mut r) = (vec![0.1f32; frames], vec![0.1f32; frames]);
+        let block = Duration::from_secs_f64(frames as f64 / RATE);
+        let mut times = Vec::new();
+        let mut late = 0;
+        for _ in 0..2000 {
+            let start = Instant::now();
+            if rt.process(&mut l, &mut r, &[], &t) != RtOutcome::Processed {
+                late += 1;
+            }
+            let took = start.elapsed();
+            times.push(took);
+            // Pace like an audio callback.
+            if let Some(rest) = block.checked_sub(took) {
+                std::thread::sleep(rest);
+            }
+        }
+        times.sort();
+        let pct = |p: f64| times[((times.len() - 1) as f64 * p) as usize];
+        println!(
+            "{frames:>4} frames ({:.2} ms): median {:?}, p99 {:?}, max {:?}, late {late}/2000",
+            block.as_secs_f64() * 1000.0,
+            pct(0.5),
+            pct(0.99),
+            times[times.len() - 1],
+        );
+    }
+}

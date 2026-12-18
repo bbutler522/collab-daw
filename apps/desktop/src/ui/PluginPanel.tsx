@@ -25,20 +25,16 @@ export function statusLabel(status: SlotStatus | undefined, frozen: boolean): st
   }
 }
 
-/** A short tag for the insert list. */
-export function statusBadge(status: SlotStatus | undefined, frozen: boolean): string | null {
-  switch (status?.state) {
-    case "ready":
-      return null;
-    case "missing":
-      return frozen ? "frozen" : "missing";
-    case "failed":
-      return frozen ? "frozen" : "failed";
-    case "crashed":
-      return frozen ? "frozen" : "crashed";
-    default:
-      return "…";
-  }
+/** A compact tag for the insert list: a class, a symbol, and its meaning. */
+export function statusBadge(
+  status: SlotStatus | undefined,
+  frozen: boolean,
+): { kind: string; text: string; title: string } | null {
+  const state = status?.state ?? "loading";
+  if (state === "ready") return null;
+  if (state === "loading") return { kind: "loading", text: "…", title: "Loading" };
+  if (frozen) return { kind: "frozen", text: "❄", title: `${statusLabel(status, frozen)}` };
+  return { kind: state, text: state === "missing" ? "?" : "!", title: statusLabel(status, frozen) };
 }
 
 function PluginParam({

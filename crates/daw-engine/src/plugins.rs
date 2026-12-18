@@ -120,13 +120,34 @@ impl PluginFx {
     }
 }
 
+thread_local! {
+    /// When the current audio callback must be done with plugins, so that
+    /// several slow ones can't add up to a glitch. Set by the renderer.
+    static BLOCK_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets (or clears) the plugin deadline for this thread's callback.
+pub(crate) fn set_block_deadline(deadline: Option<Instant>) {
+    BLOCK_DEADLINE.with(|d| d.set(deadline));
+}
+
+/// Runs a block through a plugin by the callback's deadline.
+pub(crate) fn process_plugin(
+    rt: &RtPlugin,
+    left: &mut [f32],
+    right: &mut [f32],
+    events: &[daw_plugin_ipc::ShmEvent],
+    transport: &daw_plugin_ipc::Transport,
+) -> RtOutcome {
+    let deadline = BLOCK_DEADLINE.with(|d| d.get());
+    rt.process_by(left, right, events, transport, deadline)
+}
+
 impl Processor for PluginFx {
     fn process(&mut self, block: &mut AudioBlock<'_>) {
         // Late or dead: the buffers are left as they were, so audio passes
         // through untouched for that block.
-        let _: RtOutcome = self
-            .rt
-            .process(block.left, block.right, &[], block.transport);
+        let _: RtOutcome = process_plugin(&self.rt, block.left, block.right, &[], block.transport);
     }
 
     fn latency_frames(&self) -> u32 {

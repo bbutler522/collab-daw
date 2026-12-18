@@ -42,6 +42,8 @@ struct Shared {
     signal: Signal,
     plugin: OnceLock<Arc<dyn HostedPlugin>>,
     out: Mutex<File>,
+    /// The loaded plugin's sample rate (0 before loading).
+    sample_rate: std::sync::atomic::AtomicU32,
 }
 
 impl Shared {
@@ -115,6 +117,7 @@ pub fn serve(shm: PathBuf, signal_name: &str) -> i32 {
         signal,
         plugin: OnceLock::new(),
         out: Mutex::new(out),
+        sample_rate: std::sync::atomic::AtomicU32::new(0),
     });
     // The first line tells the app both names can be removed.
     shared.event(Event::Log {
@@ -235,6 +238,9 @@ fn audio_loop(shared: &Shared) {
     let header = shared.map.header();
     let s = shared.map.ptr();
     let mut last = header.request.load(Ordering::Acquire);
+    // Promoted on the first real-time block, when the block size is known.
+    let mut realtime: Option<audio_thread_priority::RtPriorityHandle> = None;
+    let mut tried_realtime = false;
     loop {
         if shared.signal.wait().is_err() {
             break;
@@ -259,6 +265,14 @@ fn audio_loop(shared: &Shared) {
         let n_events =
             (header.event_count.load(Ordering::Relaxed) as usize).min(daw_plugin_ipc::MAX_EVENTS);
         let offline = header.flags.load(Ordering::Relaxed) & FLAG_OFFLINE != 0;
+        let rate = shared.sample_rate.load(Ordering::Relaxed);
+        if !offline && !tried_realtime && rate > 0 && frames > 0 {
+            tried_realtime = true;
+            match audio_thread_priority::promote_current_thread_to_real_time(frames as u32, rate) {
+                Ok(handle) => realtime = Some(handle),
+                Err(e) => eprintln!("[host] audio thread stays at normal priority: {e}"),
+            }
+        }
         // SAFETY: request != response, so the app has handed us the block
         // and won't touch it until we publish `response`.
         unsafe {
@@ -285,6 +299,9 @@ fn audio_loop(shared: &Shared) {
         }
         header.processed.fetch_add(1, Ordering::Relaxed);
         header.response.store(req, Ordering::Release);
+    }
+    if let Some(handle) = realtime {
+        let _ = audio_thread_priority::demote_current_thread_from_real_time(handle);
     }
 }
 
@@ -376,6 +393,9 @@ impl Host {
             PluginFormat::Vst3 => crate::vst3::Vst3Plugin::load(path, id, sample_rate)?,
         };
         let loaded = plugin.loaded();
+        self.shared
+            .sample_rate
+            .store(sample_rate.round() as u32, Ordering::Relaxed);
         self.shared
             .map
             .header()

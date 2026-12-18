@@ -13,6 +13,8 @@ use std::sync::Arc;
 /// Largest block rendered in one pass. Device callbacks larger than this are
 /// split, so scratch buffers can be allocated once up front.
 pub const MAX_BLOCK: usize = 2048;
+/// How much of an audio callback hosted plugins may use, in total.
+const PLUGIN_SHARE_OF_CALLBACK: f64 = 0.7;
 
 /// Clicks before recording starts, while the transport waits.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -416,6 +418,15 @@ impl Renderer {
         }
 
         let total = out.len() / channels;
+        // Plugins share most of the callback's time; past that they're
+        // skipped for this callback rather than making the device glitch.
+        let rate = f64::from(self.arrangement.sample_rate.max(1));
+        crate::plugins::set_block_deadline(Some(
+            std::time::Instant::now()
+                + std::time::Duration::from_secs_f64(
+                    total as f64 / rate * PLUGIN_SHARE_OF_CALLBACK,
+                ),
+        ));
         let mut done = 0;
         let mut peak_l = 0.0f32;
         let mut peak_r = 0.0f32;
@@ -705,7 +716,7 @@ fn render_plugin_instrument(
         }
     }
     if let Some(rt) = &track.plugin {
-        let _ = rt.process(left, right, &track.events, transport);
+        let _ = crate::plugins::process_plugin(rt, left, right, &track.events, transport);
     }
 }
 

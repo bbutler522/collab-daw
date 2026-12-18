@@ -637,7 +637,10 @@ button.primary:hover:not(:disabled) { background: #075985; }
 
 /* -------------------------------------------------------------- plugins */
 
+.insert-name { display: flex; align-items: center; }
+.insert-label { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .slot-badge {
+  flex: none;
   margin-left: 4px;
   padding: 0 4px;
   border-radius: 3px;
