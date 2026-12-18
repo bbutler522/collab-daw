@@ -156,7 +156,11 @@ mod imp {
             hgt: *mut c_int,
             resizable: *mut c_int,
         ) -> c_int;
-        fn cdaw_vst3_editor_attach(h: *mut Shim, parent: *mut c_void, platform: *const c_char) -> c_int;
+        fn cdaw_vst3_editor_attach(
+            h: *mut Shim,
+            parent: *mut c_void,
+            platform: *const c_char,
+        ) -> c_int;
         fn cdaw_vst3_editor_resized(h: *mut Shim, w: *mut c_int, hgt: *mut c_int);
         fn cdaw_vst3_editor_close(h: *mut Shim);
     }
@@ -176,7 +180,11 @@ mod imp {
     }
 
     fn chars(c: &[c_char]) -> String {
-        let bytes: Vec<u8> = c.iter().take_while(|&&b| b != 0).map(|&b| b as u8).collect();
+        let bytes: Vec<u8> = c
+            .iter()
+            .take_while(|&&b| b != 0)
+            .map(|&b| b as u8)
+            .collect();
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
@@ -218,7 +226,11 @@ mod imp {
     }
 
     impl Vst3Plugin {
-        pub fn load(path: &Path, id: &str, sample_rate: f64) -> Result<Arc<dyn HostedPlugin>, String> {
+        pub fn load(
+            path: &Path,
+            id: &str,
+            sample_rate: f64,
+        ) -> Result<Arc<dyn HostedPlugin>, String> {
             let p = c_path(path);
             let class = CString::new(id).map_err(|e| e.to_string())?;
             let mut err = std::ptr::null_mut();
@@ -309,7 +321,9 @@ mod imp {
 
         fn create_editor(&self, _title: &str, _scale: f64) -> Result<Option<EditorPlan>, String> {
             let (mut w, mut h, mut r) = (0, 0, 0);
-            let ok = unsafe { cdaw_vst3_editor_create(self.h, platform().as_ptr(), &mut w, &mut h, &mut r) };
+            let ok = unsafe {
+                cdaw_vst3_editor_create(self.h, platform().as_ptr(), &mut w, &mut h, &mut r)
+            };
             if ok == 0 {
                 return Ok(None);
             }
@@ -358,15 +372,20 @@ mod imp {
                         Some(slot) => slot.1 = e.value,
                         None => last.push((e.id, e.value)),
                     },
-                    OUT_GESTURE_BEGIN | OUT_GESTURE_END => out.push(MainRequest::Event(Event::ParamGesture {
-                        id: e.id,
-                        begin: e.kind == OUT_GESTURE_BEGIN,
-                    })),
+                    OUT_GESTURE_BEGIN | OUT_GESTURE_END => {
+                        out.push(MainRequest::Event(Event::ParamGesture {
+                            id: e.id,
+                            begin: e.kind == OUT_GESTURE_BEGIN,
+                        }))
+                    }
                     OUT_DIRTY => out.push(MainRequest::Event(Event::StateDirty)),
                     OUT_LATENCY => out.push(MainRequest::Event(Event::LatencyChanged {
                         frames: e.value as u32,
                     })),
-                    OUT_RESIZE => out.push(MainRequest::ResizeEditor(e.width.max(1) as u32, e.height.max(1) as u32)),
+                    OUT_RESIZE => out.push(MainRequest::ResizeEditor(
+                        e.width.max(1) as u32,
+                        e.height.max(1) as u32,
+                    )),
                     OUT_PARAMS_CHANGED => out.push(MainRequest::Event(Event::ParamsChanged)),
                     _ => {}
                 }

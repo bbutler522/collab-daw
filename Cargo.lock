@@ -831,6 +831,8 @@ version = "0.1.0"
 dependencies = [
  "cpal",
  "daw-model",
+ "daw-plugin-ipc",
+ "daw-test-plugin",
  "flacenc",
  "log",
  "midir",

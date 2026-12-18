@@ -1,8 +1,11 @@
 //! The audio-thread half of the engine.
 
-use crate::arrangement::{for_each_beat, Arrangement, ClickSegment, RtClip, RtInsert, RtKind};
+use crate::arrangement::{
+    for_each_beat, transport_at, Arrangement, ClickSegment, RtClip, RtInsert, RtKind, RtTrack,
+};
 use crate::input::InputShared;
 use crate::processor::AudioBlock;
+use daw_plugin_ipc::{ShmEvent, Transport};
 use rtrb::{Consumer, Producer};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -304,7 +307,7 @@ impl Renderer {
                     }
                 }
                 Command::SetArrangement(mut next) => {
-                    next.adopt_state(&mut self.arrangement);
+                    next.adopt_state(&mut self.arrangement, self.position);
                     let old = std::mem::replace(&mut self.arrangement, next);
                     // The garbage queue is as deep as the command queue, so this
                     // only fails if the control side stopped collecting. Dropping
@@ -346,21 +349,26 @@ impl Renderer {
             if let Some(s) = t.synth.as_mut() {
                 s.release_sequenced();
             }
+            if t.plugin.is_some() {
+                t.release_plugin_notes();
+            }
         }
     }
 
     fn play_live(&mut self, event: MidiEvent) {
-        if let Some(synth) = self
-            .arrangement
-            .tracks
-            .iter_mut()
-            .find(|t| t.live)
-            .and_then(|t| t.synth.as_mut())
-        {
-            if event.velocity > 0 {
-                synth.note_on(event.pitch, event.velocity, None);
-            } else {
-                synth.note_off(event.pitch);
+        if let Some(track) = self.arrangement.tracks.iter_mut().find(|t| t.live) {
+            if track.plugin.is_some() {
+                track.queue_event(if event.velocity > 0 {
+                    ShmEvent::note_on(0, event.pitch, event.velocity)
+                } else {
+                    ShmEvent::note_off(0, event.pitch)
+                });
+            } else if let Some(synth) = track.synth.as_mut() {
+                if event.velocity > 0 {
+                    synth.note_on(event.pitch, event.velocity, None);
+                } else {
+                    synth.note_off(event.pitch);
+                }
             }
         }
         if self.recording {
@@ -485,8 +493,10 @@ impl Renderer {
             master_inserts,
             master_gain,
             meters,
+            tempo,
             ..
         } = &mut *self.arrangement;
+        let transport = transport_at(tempo, sample_rate, block_start, playing);
 
         for [l, r] in buses.iter_mut() {
             l[..frames].fill(0.0);
@@ -545,10 +555,23 @@ impl Renderer {
                 }
             }
 
+            if track.plugin.is_some() {
+                render_plugin_instrument(
+                    track,
+                    block_start,
+                    frames,
+                    playing,
+                    &transport,
+                    left,
+                    right,
+                );
+                active = true;
+            }
+
             if !active && track.inserts.is_empty() {
                 continue;
             }
-            run_inserts(&mut track.inserts, left, right, sample_rate);
+            run_inserts(&mut track.inserts, left, right, sample_rate, &transport);
 
             for send in track.sends.iter().filter(|s| s.pre_fader) {
                 let [bl, br] = &mut buses[send.bus];
@@ -587,7 +610,7 @@ impl Renderer {
             }
         }
 
-        run_inserts(master_inserts, master_l, master_r, sample_rate);
+        run_inserts(master_inserts, master_l, master_r, sample_rate, &transport);
         let mut peak = 0.0f32;
         for i in 0..frames {
             let l = master_l[i] * *master_gain;
@@ -606,15 +629,83 @@ impl Renderer {
 }
 
 #[inline]
-fn run_inserts(inserts: &mut [RtInsert], left: &mut [f32], right: &mut [f32], sample_rate: u32) {
+fn run_inserts(
+    inserts: &mut [RtInsert],
+    left: &mut [f32],
+    right: &mut [f32],
+    sample_rate: u32,
+    transport: &Transport,
+) {
     for ins in inserts.iter_mut().filter(|i| !i.bypass) {
         if let Some(fx) = ins.fx.as_mut() {
             fx.process(&mut AudioBlock {
                 left: &mut *left,
                 right: &mut *right,
                 sample_rate,
+                transport,
             });
         }
+    }
+}
+
+/// Runs a hosted instrument for one block: queued live notes, then the
+/// sequence's note-offs and note-ons that fall in the block, in time order.
+/// `left`/`right` are silent on entry and hold the plugin's output after.
+fn render_plugin_instrument(
+    track: &mut RtTrack,
+    block_start: u64,
+    frames: usize,
+    playing: bool,
+    transport: &Transport,
+    left: &mut [f32],
+    right: &mut [f32],
+) {
+    let block_end = block_start + frames as u64;
+    let cap = track.events.capacity();
+    track.events.clear();
+    for e in track.pending.drain(..) {
+        if track.events.len() < cap {
+            track.events.push(e);
+        }
+    }
+    if playing {
+        // Offs before ons at the same frame, so a repeated note retriggers.
+        let mut i = track.note_offs.partition_point(|n| n.end < block_start);
+        while let Some(n) = track.note_offs.get(i).filter(|n| n.end < block_end) {
+            let key = n.pitch as usize;
+            if track.sounding[key] > 0 && track.events.len() < cap {
+                track.sounding[key] -= 1;
+                track
+                    .events
+                    .push(ShmEvent::note_off((n.end - block_start) as u32, n.pitch));
+            }
+            i += 1;
+        }
+        let mut j = track.notes.partition_point(|n| n.start < block_start);
+        while let Some(n) = track.notes.get(j).filter(|n| n.start < block_end) {
+            if track.events.len() < cap {
+                track.sounding[n.pitch as usize] =
+                    track.sounding[n.pitch as usize].saturating_add(1);
+                track.events.push(ShmEvent::note_on(
+                    (n.start - block_start) as u32,
+                    n.pitch,
+                    n.velocity,
+                ));
+            }
+            j += 1;
+        }
+        // Stable insertion sort by offset: tiny lists, no allocation.
+        let ev = &mut track.events;
+        for a in 1..ev.len() {
+            let mut b = a;
+            while b > 0 && ev[b - 1].offset > ev[b].offset {
+                ev.swap(b - 1, b);
+                b -= 1;
+            }
+        }
+    }
+    if let Some(rt) = &track.plugin {
+        let _ = rt.process(left, right, &track.events, transport);
     }
 }
 

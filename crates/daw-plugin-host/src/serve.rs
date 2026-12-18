@@ -156,7 +156,9 @@ pub fn serve(shm: PathBuf, signal_name: &str) -> i32 {
                 match rx.recv_timeout(next_tick.saturating_duration_since(Instant::now())) {
                     Ok(msg) => host.handle(msg, None),
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => host.handle(MainMsg::StdinClosed, None),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        host.handle(MainMsg::StdinClosed, None)
+                    }
                 }
                 if Instant::now() >= next_tick {
                     host.tick();
@@ -233,8 +235,10 @@ fn audio_loop(shared: &Shared) {
             continue;
         }
         last = req;
-        let frames = (header.frames.load(Ordering::Relaxed) as usize).min(daw_plugin_ipc::MAX_BLOCK);
-        let n_events = (header.event_count.load(Ordering::Relaxed) as usize).min(daw_plugin_ipc::MAX_EVENTS);
+        let frames =
+            (header.frames.load(Ordering::Relaxed) as usize).min(daw_plugin_ipc::MAX_BLOCK);
+        let n_events =
+            (header.event_count.load(Ordering::Relaxed) as usize).min(daw_plugin_ipc::MAX_EVENTS);
         let offline = header.flags.load(Ordering::Relaxed) & FLAG_OFFLINE != 0;
         // SAFETY: request != response, so the app has handed us the block
         // and won't touch it until we publish `response`.
@@ -279,7 +283,10 @@ struct Host {
 
 impl Host {
     fn plugin(&self) -> Result<&Arc<dyn HostedPlugin>, String> {
-        self.shared.plugin.get().ok_or_else(|| "no plugin loaded".to_string())
+        self.shared
+            .plugin
+            .get()
+            .ok_or_else(|| "no plugin loaded".to_string())
     }
 
     fn handle(&mut self, msg: MainMsg, el: Option<&ActiveEventLoop>) {
@@ -368,9 +375,7 @@ impl Host {
         let Some(el) = el else {
             return Err("plugin editors need a display".into());
         };
-        let scale = el
-            .primary_monitor()
-            .map_or(1.0, |m| m.scale_factor());
+        let scale = el.primary_monitor().map_or(1.0, |m| m.scale_factor());
         let Some(plan) = plugin.create_editor(title, scale)? else {
             return Ok(Reply::Editor { opened: false });
         };
@@ -396,10 +401,7 @@ impl Host {
             plugin.close_editor();
             e.to_string()
         })?;
-        let handle = window
-            .window_handle()
-            .map_err(|e| e.to_string())?
-            .as_raw();
+        let handle = window.window_handle().map_err(|e| e.to_string())?.as_raw();
         if let Err(e) = plugin.attach_editor(handle) {
             plugin.close_editor();
             return Err(e);
@@ -497,7 +499,10 @@ impl ApplicationHandler<MainMsg> for WinitApp<'_> {
     fn resumed(&mut self, _: &ActiveEventLoop) {}
 
     fn new_events(&mut self, el: &ActiveEventLoop, cause: StartCause) {
-        if matches!(cause, StartCause::ResumeTimeReached { .. } | StartCause::Init) {
+        if matches!(
+            cause,
+            StartCause::ResumeTimeReached { .. } | StartCause::Init
+        ) {
             self.host.tick();
             el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + TICK));
         }

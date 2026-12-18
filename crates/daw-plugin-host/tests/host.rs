@@ -60,7 +60,9 @@ fn process(h: &HostProcess, l: &mut [f32], r: &mut [f32], events: &[ShmEvent]) {
         r.copy_from_slice(&r0);
         match rt.process(l, r, events, &t) {
             RtOutcome::Processed => return,
-            RtOutcome::Late if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            RtOutcome::Late if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -68,8 +70,17 @@ fn process(h: &HostProcess, l: &mut [f32], r: &mut [f32], events: &[ShmEvent]) {
 
 #[test]
 fn scans_both_plugins_in_the_file() {
-    let plugins = scan_file(&host(), PluginFormat::Clap, &test_plugin(), Duration::from_secs(10)).unwrap();
-    let ids: Vec<_> = plugins.iter().map(|p| (p.id.as_str(), p.instrument)).collect();
+    let plugins = scan_file(
+        &host(),
+        PluginFormat::Clap,
+        &test_plugin(),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    let ids: Vec<_> = plugins
+        .iter()
+        .map(|p| (p.id.as_str(), p.instrument))
+        .collect();
     assert_eq!(ids, [(TEST_GAIN, false), (TEST_SYNTH, true)]);
     assert_eq!(plugins[0].name, "Test Gain");
     assert_eq!(plugins[0].vendor, "Collab DAW");
@@ -89,7 +100,10 @@ fn processes_audio_and_applies_parameters() {
     let (h, _events) = start(TEST_GAIN);
     let p = params(&h);
     assert_eq!(p.len(), 3);
-    assert_eq!((p[0].name.as_str(), p[0].min, p[0].max, p[0].value), ("Gain", -60.0, 12.0, 0.0));
+    assert_eq!(
+        (p[0].name.as_str(), p[0].min, p[0].max, p[0].value),
+        ("Gain", -60.0, 12.0, 0.0)
+    );
     assert!(p[1].stepped);
 
     let mut l = vec![0.5f32; 256];
@@ -97,7 +111,10 @@ fn processes_audio_and_applies_parameters() {
     process(&h, &mut l, &mut r, &[]);
     assert_eq!((l[100], r[100]), (0.5, -0.5), "0 dB passes audio unchanged");
 
-    h.send(Request::SetParams { values: vec![(0, -6.0206)] }).unwrap();
+    h.send(Request::SetParams {
+        values: vec![(0, -6.0206)],
+    })
+    .unwrap();
     // Applied at the next block (or flush).
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -118,18 +135,29 @@ fn state_round_trips_between_instances() {
     let file = dir.join(format!("cdaw-state-{}.bin", std::process::id()));
     {
         let (h, _e) = start(TEST_GAIN);
-        h.send(Request::SetParams { values: vec![(0, -12.0)] }).unwrap();
+        h.send(Request::SetParams {
+            values: vec![(0, -12.0)],
+        })
+        .unwrap();
         // A flush (no audio running) applies it; wait until it shows.
         let deadline = Instant::now() + Duration::from_secs(5);
         while params(&h)[0].value != -12.0 {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
-        h.call(Request::SaveState { path: file.clone() }, Duration::from_secs(5)).unwrap();
+        h.call(
+            Request::SaveState { path: file.clone() },
+            Duration::from_secs(5),
+        )
+        .unwrap();
     }
     let (h, _e) = start(TEST_GAIN);
     assert_eq!(params(&h)[0].value, 0.0);
-    h.call(Request::LoadState { path: file.clone() }, Duration::from_secs(5)).unwrap();
+    h.call(
+        Request::LoadState { path: file.clone() },
+        Duration::from_secs(5),
+    )
+    .unwrap();
     assert_eq!(params(&h)[0].value, -12.0);
     std::fs::remove_file(file).unwrap();
 }
@@ -165,7 +193,10 @@ fn instrument_plays_notes_and_reports_editor_changes() {
 #[test]
 fn a_crashing_plugin_only_takes_its_own_process() {
     let (h, events) = start(TEST_GAIN);
-    h.send(Request::SetParams { values: vec![(1, 1.0)] }).unwrap();
+    h.send(Request::SetParams {
+        values: vec![(1, 1.0)],
+    })
+    .unwrap();
     let rt = h.rt(false);
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -182,7 +213,10 @@ fn a_crashing_plugin_only_takes_its_own_process() {
     assert!(!h.is_alive());
     let got_exit = events.iter().any(|e| e == HostEvent::Exited);
     assert!(got_exit);
-    assert!(matches!(h.call(Request::Params, Duration::from_secs(1)), Err(daw_plugin_ipc::HostError::Exited)));
+    assert!(matches!(
+        h.call(Request::Params, Duration::from_secs(1)),
+        Err(daw_plugin_ipc::HostError::Exited)
+    ));
 }
 
 #[test]
@@ -191,7 +225,10 @@ fn a_slow_plugin_misses_its_deadline_without_blocking() {
     let mut l = vec![0.5f32; 128];
     let mut r = vec![0.5f32; 128];
     process(&h, &mut l, &mut r, &[]);
-    h.send(Request::SetParams { values: vec![(2, 50.0)] }).unwrap();
+    h.send(Request::SetParams {
+        values: vec![(2, 50.0)],
+    })
+    .unwrap();
     std::thread::sleep(Duration::from_millis(100));
     let rt = h.rt(false);
     let mut late = 0;
@@ -212,8 +249,14 @@ fn a_slow_plugin_misses_its_deadline_without_blocking() {
     assert!(h.take_late_blocks() >= 4);
     // Offline rendering waits for it instead.
     let off = h.rt(true);
-    h.send(Request::SetParams { values: vec![(2, 0.0)] }).unwrap();
+    h.send(Request::SetParams {
+        values: vec![(2, 0.0)],
+    })
+    .unwrap();
     let mut l = vec![0.5f32; 128];
     let mut r = vec![0.5f32; 128];
-    assert_eq!(off.process(&mut l, &mut r, &[], &Transport::default()), RtOutcome::Processed);
+    assert_eq!(
+        off.process(&mut l, &mut r, &[], &Transport::default()),
+        RtOutcome::Processed
+    );
 }

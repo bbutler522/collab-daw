@@ -218,10 +218,62 @@ pub fn encode_take_flac(
     Ok(())
 }
 
+/// Encodes planar audio (one `Vec` per channel, equal lengths) as 24-bit
+/// FLAC, padded with silence to whole FLAC blocks like takes are.
+pub fn encode_flac(
+    channels: &[Vec<f32>],
+    sample_rate: u32,
+    out_path: &Path,
+) -> Result<(), EncodeError> {
+    let n_ch = channels.len();
+    if n_ch == 0 {
+        return Err(EncodeError::NoSuchChannel(0));
+    }
+    let frames = channels.iter().map(Vec::len).min().unwrap_or(0) as u64;
+    let config = flacenc::config::Encoder::default()
+        .into_verified()
+        .map_err(|e| EncodeError::Flac(format!("{e:?}")))?;
+    let block = config.block_size as u64;
+    let padded = frames.max(1).div_ceil(block) * block;
+    let mut samples = vec![0i32; padded as usize * n_ch];
+    for (ch, data) in channels.iter().enumerate() {
+        for (i, &v) in data.iter().take(frames as usize).enumerate() {
+            samples[i * n_ch + ch] = (v.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
+        }
+    }
+    let source = flacenc::source::MemSource::from_samples(&samples, n_ch, 24, sample_rate as usize);
+    let stream = flacenc::encode_with_fixed_block_size(&config, source, config.block_size)
+        .map_err(|e| EncodeError::Flac(e.to_string()))?;
+    let mut sink = flacenc::bitsink::ByteSink::new();
+    stream
+        .write(&mut sink)
+        .map_err(|e| EncodeError::Flac(e.to_string()))?;
+    std::fs::write(out_path, sink.as_slice())?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use daw_model::TempoPoint;
+
+    #[test]
+    fn encodes_planar_audio() {
+        let dir = std::env::temp_dir().join(format!("daw-flac-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("planar.flac");
+        let l: Vec<f32> = (0..5000).map(|i| (i as f32 / 5000.0) - 0.5).collect();
+        let r: Vec<f32> = l.iter().map(|v| -v).collect();
+        encode_flac(&[l.clone(), r], 8_000, &out).unwrap();
+        let d = crate::decode::decode_file(&out).unwrap();
+        assert_eq!(
+            (d.sample_rate, d.num_channels(), d.frames()),
+            (8_000, 2, 8_192)
+        );
+        assert!((d.channels[0][1234] - l[1234]).abs() < 1e-4);
+        assert!((d.channels[1][1234] + l[1234]).abs() < 1e-4);
+        std::fs::remove_file(out).unwrap();
+    }
 
     fn tempo_120() -> TempoMap {
         TempoMap::new(

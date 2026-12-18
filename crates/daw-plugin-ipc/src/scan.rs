@@ -166,7 +166,11 @@ pub fn scan_file(
     let out = out.join().unwrap_or_default();
     let err = err.join().unwrap_or_default();
     if !status.success() {
-        let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
+        let last = err
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("");
         return Err(if last.is_empty() {
             format!("crashed while loading ({status})")
         } else {
@@ -174,7 +178,11 @@ pub fn scan_file(
         });
     }
     // The last line is the result; plugins may print before it.
-    let line = out.lines().rev().find(|l| l.starts_with('[')).unwrap_or("[]");
+    let line = out
+        .lines()
+        .rev()
+        .find(|l| l.starts_with('['))
+        .unwrap_or("[]");
     serde_json::from_str(line).map_err(|e| format!("unreadable scan result: {e}"))
 }
 
@@ -268,9 +276,10 @@ impl ScanCache {
             .into_iter()
             .filter(|(format, path, stamp)| {
                 force
-                    || self.files.get(path).is_none_or(|e| {
-                        e.stamp != *stamp || e.format != Some(*format)
-                    })
+                    || self
+                        .files
+                        .get(path)
+                        .is_none_or(|e| e.stamp != *stamp || e.format != Some(*format))
             })
             .collect();
 
@@ -289,10 +298,12 @@ impl ScanCache {
                     };
                     progress(path);
                     let result = scan_file(host, *format, path, SCAN_TIMEOUT);
-                    results
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push((*format, path.clone(), *stamp, result));
+                    results.lock().unwrap_or_else(|e| e.into_inner()).push((
+                        *format,
+                        path.clone(),
+                        *stamp,
+                        result,
+                    ));
                 });
             }
         });

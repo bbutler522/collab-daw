@@ -32,6 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sends: Default::default(),
         inserts: Default::default(),
         instrument: None,
+        freeze: None,
     };
     track.clips.insert(
         "clip".into(),

@@ -278,7 +278,9 @@ static HOST_GUI: clap_host_gui = clap_host_gui {
 };
 
 unsafe extern "C" fn latency_changed(host: *const clap_host) {
-    host_data(host).latency_changed.store(true, Ordering::Release);
+    host_data(host)
+        .latency_changed
+        .store(true, Ordering::Release);
 }
 static HOST_LATENCY: clap_host_latency = clap_host_latency {
     changed: Some(latency_changed),
@@ -291,7 +293,11 @@ unsafe extern "C" fn log_log(_: *const clap_host, severity: clap_log_severity, m
 }
 static HOST_LOG: clap_host_log = clap_host_log { log: Some(log_log) };
 
-unsafe extern "C" fn timer_register(host: *const clap_host, period_ms: u32, id: *mut clap_id) -> bool {
+unsafe extern "C" fn timer_register(
+    host: *const clap_host,
+    period_ms: u32,
+    id: *mut clap_id,
+) -> bool {
     let h = host_data(host);
     let new_id = h.next_timer.fetch_add(1, Ordering::Relaxed);
     let period = Duration::from_millis(u64::from(period_ms.max(5)));
@@ -390,7 +396,11 @@ impl AnyEvent {
     fn midi(time: u32, data: [u8; 3]) -> Self {
         AnyEvent {
             midi: clap_event_midi {
-                header: header(CLAP_EVENT_MIDI, std::mem::size_of::<clap_event_midi>(), time),
+                header: header(
+                    CLAP_EVENT_MIDI,
+                    std::mem::size_of::<clap_event_midi>(),
+                    time,
+                ),
                 port_index: 0,
                 data,
             },
@@ -431,7 +441,10 @@ struct OutEvents {
     list: Vec<OutEvent>,
 }
 
-unsafe extern "C" fn out_try_push(list: *const clap_output_events, ev: *const clap_event_header) -> bool {
+unsafe extern "C" fn out_try_push(
+    list: *const clap_output_events,
+    ev: *const clap_event_header,
+) -> bool {
     let l = &mut *((*list).ctx as *mut OutEvents);
     if l.list.len() >= MAX_OUT_EVENTS || (*ev).space_id != CLAP_CORE_EVENT_SPACE_ID {
         return false;
@@ -474,7 +487,8 @@ struct Port {
 
 impl Port {
     fn new(channels: u32) -> Self {
-        let mut channels: Vec<Vec<f32>> = (0..channels.max(1)).map(|_| vec![0.0; MAX_BLOCK]).collect();
+        let mut channels: Vec<Vec<f32>> =
+            (0..channels.max(1)).map(|_| vec![0.0; MAX_BLOCK]).collect();
         let ptrs = channels.iter_mut().map(|c| c.as_mut_ptr()).collect();
         Self { channels, ptrs }
     }
@@ -570,7 +584,9 @@ impl ClapPlugin {
         let c_id = CString::new(id).map_err(|e| e.to_string())?;
         // SAFETY: factory and host are valid; the plugin is used per CLAP's rules.
         let plugin = unsafe {
-            let create = factory.create_plugin.ok_or("factory can't create plugins")?;
+            let create = factory
+                .create_plugin
+                .ok_or("factory can't create plugins")?;
             let p = create(factory, &host.clap, c_id.as_ptr());
             if p.is_null() {
                 return Err(format!("this file has no plugin with id {id}"));
@@ -858,7 +874,10 @@ impl HostedPlugin for ClapPlugin {
     }
 
     fn save_state(&self) -> Result<Vec<u8>, String> {
-        let state = self.exts().state.ok_or("this plugin can't save its state")?;
+        let state = self
+            .exts()
+            .state
+            .ok_or("this plugin can't save its state")?;
         unsafe extern "C" fn write(s: *const clap_ostream, buf: *const c_void, size: u64) -> i64 {
             let out = &mut *((*s).ctx as *mut Vec<u8>);
             out.extend_from_slice(std::slice::from_raw_parts(buf as *const u8, size as usize));
@@ -1164,8 +1183,12 @@ impl HostedPlugin for ClapPlugin {
                     0.0,
                 ),
                 // Wildcard key and channel: every voice.
-                (EventKind::AllNotesOff, false) => AnyEvent::note(CLAP_EVENT_NOTE_CHOKE, t, -1, -1, 0.0),
-                (EventKind::NoteOn, true) => AnyEvent::midi(t, [0x90 | e.channel, e.key, e.velocity.max(1)]),
+                (EventKind::AllNotesOff, false) => {
+                    AnyEvent::note(CLAP_EVENT_NOTE_CHOKE, t, -1, -1, 0.0)
+                }
+                (EventKind::NoteOn, true) => {
+                    AnyEvent::midi(t, [0x90 | e.channel, e.key, e.velocity.max(1)])
+                }
                 (EventKind::NoteOff, true) => AnyEvent::midi(t, [0x80 | e.channel, e.key, 0]),
                 (EventKind::AllNotesOff, true) => AnyEvent::midi(t, [0xb0, 123, 0]),
             };
@@ -1209,7 +1232,11 @@ impl HostedPlugin for ClapPlugin {
             flags |= CLAP_TRANSPORT_IS_PLAYING;
         }
         let transport = clap_event_transport {
-            header: header(CLAP_EVENT_TRANSPORT, std::mem::size_of::<clap_event_transport>(), 0),
+            header: header(
+                CLAP_EVENT_TRANSPORT,
+                std::mem::size_of::<clap_event_transport>(),
+                0,
+            ),
             flags,
             song_pos_beats: (t.beats * CLAP_BEATTIME_FACTOR as f64).round() as i64,
             song_pos_seconds: (t.frame as f64 / self.sample_rate * CLAP_SECTIME_FACTOR as f64)

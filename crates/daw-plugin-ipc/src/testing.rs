@@ -60,7 +60,10 @@ pub fn test_plugin() -> PathBuf {
             "libdaw_test_plugin.so"
         };
         // A dev-dependency on daw-test-plugin leaves it in deps/.
-        let candidates = [profile_dir().join("deps").join(name), profile_dir().join(name)];
+        let candidates = [
+            profile_dir().join("deps").join(name),
+            profile_dir().join(name),
+        ];
         let built = match candidates.iter().find(|p| p.is_file()) {
             Some(p) => p.clone(),
             None => {

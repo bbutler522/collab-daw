@@ -194,7 +194,10 @@ impl Mapping {
     pub fn open(path: &Path) -> io::Result<Self> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
         if file.metadata()?.len() < SHARED_SIZE as u64 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "mapping too small"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "mapping too small",
+            ));
         }
         // SAFETY: the creator sized it; access is ordered by the handshake.
         let map = unsafe { memmap2::MmapMut::map_mut(&file)? };

@@ -37,8 +37,16 @@ const SYNTH_ID: &CStr = c"app.collabdaw.test.synth";
 
 struct Features([*const c_char; 3]);
 unsafe impl Sync for Features {}
-static GAIN_FEATURES: Features = Features([c"audio-effect".as_ptr(), c"stereo".as_ptr(), std::ptr::null()]);
-static SYNTH_FEATURES: Features = Features([c"instrument".as_ptr(), c"synthesizer".as_ptr(), std::ptr::null()]);
+static GAIN_FEATURES: Features = Features([
+    c"audio-effect".as_ptr(),
+    c"stereo".as_ptr(),
+    std::ptr::null(),
+]);
+static SYNTH_FEATURES: Features = Features([
+    c"instrument".as_ptr(),
+    c"synthesizer".as_ptr(),
+    std::ptr::null(),
+]);
 
 struct Desc(clap_plugin_descriptor);
 unsafe impl Sync for Desc {}
@@ -76,11 +84,35 @@ struct Param {
 }
 
 const GAIN_PARAMS: [Param; 3] = [
-    Param { name: c"Gain", min: -60.0, max: 12.0, default: 0.0, stepped: false },
-    Param { name: c"Crash", min: 0.0, max: 1.0, default: 0.0, stepped: true },
-    Param { name: c"Stall ms", min: 0.0, max: 200.0, default: 0.0, stepped: true },
+    Param {
+        name: c"Gain",
+        min: -60.0,
+        max: 12.0,
+        default: 0.0,
+        stepped: false,
+    },
+    Param {
+        name: c"Crash",
+        min: 0.0,
+        max: 1.0,
+        default: 0.0,
+        stepped: true,
+    },
+    Param {
+        name: c"Stall ms",
+        min: 0.0,
+        max: 200.0,
+        default: 0.0,
+        stepped: true,
+    },
 ];
-const SYNTH_PARAMS: [Param; 1] = [Param { name: c"Level", min: 0.0, max: 1.0, default: 0.5, stepped: false }];
+const SYNTH_PARAMS: [Param; 1] = [Param {
+    name: c"Level",
+    min: 0.0,
+    max: 1.0,
+    default: 0.5,
+    stepped: false,
+}];
 
 struct Voice {
     key: i16,
@@ -205,7 +237,10 @@ unsafe extern "C" fn reset(plugin: *const clap_plugin) {
     Plugin::from(plugin).voices.clear();
 }
 
-unsafe extern "C" fn process(plugin: *const clap_plugin, process: *const clap_process) -> clap_process_status {
+unsafe extern "C" fn process(
+    plugin: *const clap_plugin,
+    process: *const clap_process,
+) -> clap_process_status {
     let p = Plugin::from(plugin);
     let pr = &*process;
     let frames = pr.frames_count as usize;
@@ -296,7 +331,11 @@ unsafe extern "C" fn params_count(plugin: *const clap_plugin) -> u32 {
     Plugin::from(plugin).params().len() as u32
 }
 
-unsafe extern "C" fn params_info(plugin: *const clap_plugin, index: u32, info: *mut clap_param_info) -> bool {
+unsafe extern "C" fn params_info(
+    plugin: *const clap_plugin,
+    index: u32,
+    info: *mut clap_param_info,
+) -> bool {
     let Some(p) = Plugin::from(plugin).params().get(index as usize) else {
         return false;
     };
@@ -331,7 +370,13 @@ unsafe extern "C" fn params_value(plugin: *const clap_plugin, id: clap_id, out: 
     }
 }
 
-unsafe extern "C" fn params_to_text(_: *const clap_plugin, _: clap_id, v: f64, buf: *mut c_char, cap: u32) -> bool {
+unsafe extern "C" fn params_to_text(
+    _: *const clap_plugin,
+    _: clap_id,
+    v: f64,
+    buf: *mut c_char,
+    cap: u32,
+) -> bool {
     let s = format!("{v:.2}\0");
     let n = s.len().min(cap as usize);
     std::ptr::copy_nonoverlapping(s.as_ptr() as *const c_char, buf, n);
@@ -339,11 +384,20 @@ unsafe extern "C" fn params_to_text(_: *const clap_plugin, _: clap_id, v: f64, b
     true
 }
 
-unsafe extern "C" fn params_from_text(_: *const clap_plugin, _: clap_id, _: *const c_char, _: *mut f64) -> bool {
+unsafe extern "C" fn params_from_text(
+    _: *const clap_plugin,
+    _: clap_id,
+    _: *const c_char,
+    _: *mut f64,
+) -> bool {
     false
 }
 
-unsafe extern "C" fn params_flush(plugin: *const clap_plugin, input: *const clap_input_events, _: *const clap_output_events) {
+unsafe extern "C" fn params_flush(
+    plugin: *const clap_plugin,
+    input: *const clap_input_events,
+    _: *const clap_output_events,
+) {
     Plugin::from(plugin).handle_events(input, None);
 }
 
@@ -367,7 +421,11 @@ unsafe extern "C" fn state_save(plugin: *const clap_plugin, stream: *const clap_
     let s = &*stream;
     let mut off = 0;
     while off < bytes.len() {
-        let n = s.write.unwrap()(stream, bytes[off..].as_ptr() as *const c_void, (bytes.len() - off) as u64);
+        let n = s.write.unwrap()(
+            stream,
+            bytes[off..].as_ptr() as *const c_void,
+            (bytes.len() - off) as u64,
+        );
         if n <= 0 {
             return false;
         }
@@ -394,8 +452,15 @@ unsafe extern "C" fn state_load(plugin: *const clap_plugin, stream: *const clap_
     if bytes.len() < 12 || &bytes[..4] != b"CDTP" {
         return false;
     }
-    p.tag.store(u64::from_le_bytes(bytes[4..12].try_into().unwrap()), Ordering::Relaxed);
-    for (i, chunk) in bytes[12..].chunks_exact(8).enumerate().take(p.params().len()) {
+    p.tag.store(
+        u64::from_le_bytes(bytes[4..12].try_into().unwrap()),
+        Ordering::Relaxed,
+    );
+    for (i, chunk) in bytes[12..]
+        .chunks_exact(8)
+        .enumerate()
+        .take(p.params().len())
+    {
         p.set(i, f64::from_le_bytes(chunk.try_into().unwrap()));
     }
     true
@@ -413,7 +478,12 @@ unsafe extern "C" fn audio_ports_count(plugin: *const clap_plugin, is_input: boo
     }
 }
 
-unsafe extern "C" fn audio_ports_get(_: *const clap_plugin, index: u32, is_input: bool, info: *mut clap_audio_port_info) -> bool {
+unsafe extern "C" fn audio_ports_get(
+    _: *const clap_plugin,
+    index: u32,
+    is_input: bool,
+    info: *mut clap_audio_port_info,
+) -> bool {
     if index != 0 {
         return false;
     }
@@ -436,7 +506,12 @@ unsafe extern "C" fn note_ports_count(_: *const clap_plugin, is_input: bool) -> 
     u32::from(is_input)
 }
 
-unsafe extern "C" fn note_ports_get(_: *const clap_plugin, index: u32, is_input: bool, info: *mut clap_note_port_info) -> bool {
+unsafe extern "C" fn note_ports_get(
+    _: *const clap_plugin,
+    index: u32,
+    is_input: bool,
+    info: *mut clap_note_port_info,
+) -> bool {
     if index != 0 || !is_input {
         return false;
     }
@@ -457,7 +532,9 @@ unsafe extern "C" fn latency_get(_: *const clap_plugin) -> u32 {
     0
 }
 
-static LATENCY: clap_plugin_latency = clap_plugin_latency { get: Some(latency_get) };
+static LATENCY: clap_plugin_latency = clap_plugin_latency {
+    get: Some(latency_get),
+};
 
 // ------------------------------------------------------------ factory
 
@@ -465,7 +542,10 @@ unsafe extern "C" fn factory_count(_: *const clap_plugin_factory) -> u32 {
     2
 }
 
-unsafe extern "C" fn factory_descriptor(_: *const clap_plugin_factory, index: u32) -> *const clap_plugin_descriptor {
+unsafe extern "C" fn factory_descriptor(
+    _: *const clap_plugin_factory,
+    index: u32,
+) -> *const clap_plugin_descriptor {
     match index {
         0 => &GAIN_DESC.0,
         1 => &SYNTH_DESC.0,
@@ -473,7 +553,11 @@ unsafe extern "C" fn factory_descriptor(_: *const clap_plugin_factory, index: u3
     }
 }
 
-unsafe extern "C" fn factory_create(_: *const clap_plugin_factory, host: *const clap_host, id: *const c_char) -> *const clap_plugin {
+unsafe extern "C" fn factory_create(
+    _: *const clap_plugin_factory,
+    host: *const clap_host,
+    id: *const c_char,
+) -> *const clap_plugin {
     let id = CStr::from_ptr(id);
     let (kind, desc) = if id == GAIN_ID {
         (Kind::Gain, &GAIN_DESC.0)

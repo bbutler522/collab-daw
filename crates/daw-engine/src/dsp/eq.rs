@@ -81,6 +81,7 @@ mod tests {
             left: &mut l,
             right: &mut r,
             sample_rate: 48_000,
+            transport: &Default::default(),
         });
         // Skip the settling time.
         rms(&l[4800..]) / rms(&input[4800..])

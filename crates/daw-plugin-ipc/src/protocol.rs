@@ -84,13 +84,21 @@ pub enum Request {
     Params,
     /// Sets parameters (plain values, as `ParamInfo` describes them).
     /// Applied at the start of the next block. No reply is sent.
-    SetParams { values: Vec<(u32, f64)> },
+    SetParams {
+        values: Vec<(u32, f64)>,
+    },
     /// Writes the plugin's full state to `path`.
-    SaveState { path: PathBuf },
+    SaveState {
+        path: PathBuf,
+    },
     /// Restores the plugin's state from `path`.
-    LoadState { path: PathBuf },
+    LoadState {
+        path: PathBuf,
+    },
     /// Opens the plugin's own editor in a window titled `title`.
-    OpenEditor { title: String },
+    OpenEditor {
+        title: String,
+    },
     CloseEditor,
     /// Stops processing, unloads the plugin and exits.
     Shutdown,
@@ -147,9 +155,13 @@ impl From<ReplyResult> for Result<Reply, String> {
 pub enum Reply {
     Done,
     Loaded(LoadedPlugin),
-    Params { params: Vec<ParamInfo> },
+    Params {
+        params: Vec<ParamInfo>,
+    },
     /// The editor opened; `false` if the plugin has none.
-    Editor { opened: bool },
+    Editor {
+        opened: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -188,18 +200,28 @@ pub struct ParamInfo {
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Event {
     /// A parameter moved in the plugin's editor (or the plugin changed it).
-    ParamChanged { id: u32, value: f64 },
+    ParamChanged {
+        id: u32,
+        value: f64,
+    },
     /// The user grabbed (`true`) or let go of (`false`) a control.
-    ParamGesture { id: u32, begin: bool },
+    ParamGesture {
+        id: u32,
+        begin: bool,
+    },
     /// State outside the parameters changed (a preset, a loaded sample).
     StateDirty,
     /// Parameters were added, removed or renamed; ask again.
     ParamsChanged,
-    LatencyChanged { frames: u32 },
+    LatencyChanged {
+        frames: u32,
+    },
     /// The user closed the editor window.
     EditorClosed,
     /// Something worth a line in the app's log.
-    Log { message: String },
+    Log {
+        message: String,
+    },
 }
 
 #[cfg(test)]

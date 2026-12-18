@@ -1,7 +1,9 @@
 //! Starting a host process and talking to it.
 
 use crate::protocol::{Envelope, Event, Message, Reply, Request};
-use crate::shm::{shm_dir, Mapping, ShmEvent, Transport, FLAG_OFFLINE, FLAG_PLAYING, MAX_BLOCK, MAX_EVENTS};
+use crate::shm::{
+    shm_dir, Mapping, ShmEvent, Transport, FLAG_OFFLINE, FLAG_PLAYING, MAX_BLOCK, MAX_EVENTS,
+};
 use crate::signal::Signal;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -335,8 +337,7 @@ impl RtPlugin {
             self.wait_for(seq)
         } else {
             let rate = self.shared.sample_rate.load(Ordering::Relaxed).max(1);
-            let budget =
-                Duration::from_secs_f64(frames as f64 / f64::from(rate) * REALTIME_BUDGET);
+            let budget = Duration::from_secs_f64(frames as f64 / f64::from(rate) * REALTIME_BUDGET);
             self.spin_until(seq, budget)
         };
         if !done {

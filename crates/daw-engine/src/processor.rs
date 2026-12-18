@@ -1,7 +1,7 @@
 //! The insert-effect extension point.
 //!
 //! Every insert effect, whether built in (see [`crate::dsp`]) or a hosted
-//! VST3/CLAP plugin later, implements [`Processor`]. The renderer runs each
+//! VST3/CLAP plugin ([`crate::plugins::PluginFx`]), implements [`Processor`]. The renderer runs each
 //! track's chain in place over the track's scratch buffers, then applies
 //! fader and pan and sums into a bus or the master.
 //!
@@ -9,14 +9,16 @@
 //! compile builds fresh ones, but when the new arrangement reaches the audio
 //! thread the renderer moves the running instance with the same insert id
 //! across and only applies the new parameters, so editing a project while it
-//! plays never cuts a tail. Hosting will happen out of process eventually so
-//! a crashing plugin cannot take the session down.
+//! plays never cuts a tail. Hosted plugins run in their own processes, so a
+//! crashing plugin cannot take the session down.
 
 /// A block of planar stereo audio processed in place.
 pub struct AudioBlock<'a> {
     pub left: &'a mut [f32],
     pub right: &'a mut [f32],
     pub sample_rate: u32,
+    /// Where the song is, for tempo-synced plugins.
+    pub transport: &'a daw_plugin_ipc::Transport,
 }
 
 pub trait Processor: Send {

@@ -33,7 +33,10 @@ fn scan(format: PluginFormat, path: &Path) -> i32 {
     match result {
         Ok(plugins) => {
             // The app reads the last line that starts with '['.
-            println!("\n{}", serde_json::to_string(&plugins).expect("serializable"));
+            println!(
+                "\n{}",
+                serde_json::to_string(&plugins).expect("serializable")
+            );
             0
         }
         Err(e) => {
@@ -52,7 +55,12 @@ fn usage() -> i32 {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let code = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+    let code = match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
         ["scan", format, path] => match parse_format(format) {
             Some(f) => scan(f, Path::new(path)),
             None => usage(),

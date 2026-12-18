@@ -14,13 +14,15 @@
 //! on the audio thread either.
 //!
 //! [`processor::Processor`] is the extension point for track inserts: built-in
-//! effects first, then VST3 and CLAP plugin hosts behind the same trait.
+//! effects, and hosted VST3 and CLAP plugins ([`plugins`]) behind the same
+//! trait. Plugins run in their own processes; see `daw-plugin-ipc`.
 
 pub mod arrangement;
 pub mod audio;
 pub mod decode;
 pub mod dsp;
 mod engine;
+pub mod freeze;
 pub mod input;
 #[cfg(feature = "device")]
 pub mod input_device;
@@ -33,6 +35,7 @@ pub mod null_output;
 #[cfg(feature = "device")]
 pub mod output;
 pub mod peaks;
+pub mod plugins;
 pub mod processor;
 pub mod recorder;
 pub mod recording;

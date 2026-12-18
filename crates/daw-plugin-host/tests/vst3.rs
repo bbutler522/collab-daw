@@ -46,13 +46,20 @@ fn load(info: &PluginInfo) -> HostProcess {
 
 fn run(h: &HostProcess, l: &mut [f32], r: &mut [f32], events: &[ShmEvent]) {
     let rt = h.rt(true);
-    let t = Transport { tempo: 120.0, time_sig: [4, 4], playing: true, ..Default::default() };
+    let t = Transport {
+        tempo: 120.0,
+        time_sig: [4, 4],
+        playing: true,
+        ..Default::default()
+    };
     assert_eq!(rt.process(l, r, events, &t), RtOutcome::Processed);
 }
 
 #[test]
 fn delay_scans_loads_processes_and_keeps_state() {
-    let Some(plugins) = scan("adelay.vst3") else { return };
+    let Some(plugins) = scan("adelay.vst3") else {
+        return;
+    };
     assert_eq!(plugins.len(), 1, "{plugins:?}");
     let info = &plugins[0];
     assert_eq!(info.id.len(), 32);
@@ -81,8 +88,15 @@ fn delay_scans_loads_processes_and_keeps_state() {
     assert!(first_echo.is_some_and(|f| f > 0), "{first_echo:?}");
 
     let file = std::env::temp_dir().join(format!("cdaw-vst3-state-{}.bin", std::process::id()));
-    let id = params[0].id;
-    h.send(Request::SetParams { values: vec![(id, 0.75)] }).unwrap();
+    let id = params
+        .iter()
+        .find(|p| p.name == "Delay")
+        .expect("Delay parameter")
+        .id;
+    h.send(Request::SetParams {
+        values: vec![(id, 0.75)],
+    })
+    .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let mut l = vec![0.0f32; 64];
@@ -101,9 +115,17 @@ fn delay_scans_loads_processes_and_keeps_state() {
         }
         assert!(Instant::now() < deadline, "param never applied ({v})");
     }
-    h.call(Request::SaveState { path: file.clone() }, Duration::from_secs(5)).unwrap();
+    h.call(
+        Request::SaveState { path: file.clone() },
+        Duration::from_secs(5),
+    )
+    .unwrap();
     let h2 = load(info);
-    h2.call(Request::LoadState { path: file.clone() }, Duration::from_secs(5)).unwrap();
+    h2.call(
+        Request::LoadState { path: file.clone() },
+        Duration::from_secs(5),
+    )
+    .unwrap();
     let v = match h2.call(Request::Params, Duration::from_secs(5)).unwrap() {
         Reply::Params { params } => params.iter().find(|p| p.id == id).unwrap().value,
         _ => unreachable!(),
@@ -114,17 +136,28 @@ fn delay_scans_loads_processes_and_keeps_state() {
 
 #[test]
 fn mda_synth_plays_notes() {
-    let Some(plugins) = scan("mda-vst3.vst3") else { return };
+    let Some(plugins) = scan("mda-vst3.vst3") else {
+        return;
+    };
     let synth = plugins
         .iter()
         .find(|p| p.instrument && p.name.contains("JX10"))
-        .unwrap_or_else(|| plugins.iter().find(|p| p.instrument).expect("an instrument"));
+        .unwrap_or_else(|| {
+            plugins
+                .iter()
+                .find(|p| p.instrument)
+                .expect("an instrument")
+        });
     let h = load(synth);
     let mut peak = 0.0f32;
     for block in 0..20 {
         let mut l = vec![0.0f32; 1024];
         let mut r = vec![0.0f32; 1024];
-        let events = if block == 0 { vec![ShmEvent::note_on(0, 60, 110)] } else { vec![] };
+        let events = if block == 0 {
+            vec![ShmEvent::note_on(0, 60, 110)]
+        } else {
+            vec![]
+        };
         run(&h, &mut l, &mut r, &events);
         peak = l.iter().fold(peak, |m, s| m.max(s.abs()));
     }
