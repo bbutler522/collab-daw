@@ -19,6 +19,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub mod devices;
 pub mod tempo;
 pub use tempo::{TempoMap, TempoPoint};
 
@@ -27,7 +28,9 @@ pub type Id = String;
 /// Current schema version. Bump on breaking changes and add a forward
 /// migration where projects are loaded (`apps/desktop/src/project/doc.ts`,
 /// `migrateJSON`). 2: `Asset::storage_key` is `assets/<sha256>`.
-pub const SCHEMA_VERSION: u32 = 2;
+/// 3: mixer (buses, sends, inserts, master), instrument tracks and MIDI
+/// clips. All new fields are optional, so schema 2 documents read as-is.
+pub const SCHEMA_VERSION: u32 = 3;
 pub const TICKS_PER_QUARTER: u32 = 960;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -39,6 +42,27 @@ pub struct Project {
     pub tracks: BTreeMap<Id, Track>,
     #[serde(default)]
     pub assets: BTreeMap<Id, Asset>,
+    #[serde(default)]
+    pub master: Master,
+}
+
+/// The master bus: everything ends up here.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Master {
+    #[serde(default)]
+    pub volume_db: f32,
+    #[serde(default)]
+    pub inserts: BTreeMap<Id, Insert>,
+}
+
+impl Default for Master {
+    fn default() -> Self {
+        Self {
+            volume_db: 0.0,
+            inserts: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -52,7 +76,12 @@ pub struct Meta {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TrackKind {
+    /// Plays audio clips.
     Audio,
+    /// Plays MIDI clips through its instrument.
+    Instrument,
+    /// Mixes what other tracks route or send to it. Has no clips.
+    Bus,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -70,6 +99,82 @@ pub struct Track {
     pub solo: bool,
     #[serde(default)]
     pub clips: BTreeMap<Id, Clip>,
+    /// The bus this track feeds. `None` (or a track that isn't a bus) means
+    /// the master.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<Id>,
+    #[serde(default)]
+    pub sends: BTreeMap<Id, TrackSend>,
+    /// Insert effects, run in `order`.
+    #[serde(default)]
+    pub inserts: BTreeMap<Id, Insert>,
+    /// What an instrument track plays its MIDI through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument: Option<Instrument>,
+}
+
+/// A copy of a track's signal sent to a bus, for example to share a reverb.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackSend {
+    /// The bus track it goes to.
+    pub target: Id,
+    pub level_db: f32,
+    /// Taken before the fader and pan instead of after.
+    #[serde(default)]
+    pub pre_fader: bool,
+}
+
+/// One effect slot. `kind` names a built-in effect in `devices.json`;
+/// hosted plugins will add their own kinds in milestone 5.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Insert {
+    /// Fractional sort key, so concurrent reorders merge.
+    pub order: f64,
+    pub kind: String,
+    #[serde(default)]
+    pub bypass: bool,
+    /// Parameter values by id. Each is its own CRDT entry, so two people
+    /// turning different knobs of one effect both win.
+    #[serde(default)]
+    pub params: BTreeMap<String, f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Instrument {
+    pub kind: String,
+    #[serde(default)]
+    pub params: BTreeMap<String, f64>,
+}
+
+/// A MIDI note inside a clip. `start_tick` is measured from the start of
+/// the clip's source, like audio, so trimming the clip's left edge
+/// (`offset_ticks`) hides notes rather than moving them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Note {
+    /// MIDI note number, 0..=127 (60 is middle C).
+    pub pitch: f32,
+    pub start_tick: i64,
+    pub length_ticks: i64,
+    /// 1..=127
+    pub velocity: f32,
+}
+
+impl Track {
+    /// Inserts in processing order. Ties break by id so every peer agrees.
+    pub fn ordered_inserts(&self) -> Vec<(&Id, &Insert)> {
+        ordered_inserts(&self.inserts)
+    }
+}
+
+/// Inserts sorted by `order`, ties broken by id.
+pub fn ordered_inserts(inserts: &BTreeMap<Id, Insert>) -> Vec<(&Id, &Insert)> {
+    let mut list: Vec<_> = inserts.iter().collect();
+    list.sort_by(|a, b| a.1.order.total_cmp(&b.1.order).then_with(|| a.0.cmp(b.0)));
+    list
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -95,6 +200,10 @@ impl Clip {
 pub enum ClipSource {
     #[serde(rename_all = "camelCase")]
     Audio { asset_id: Id },
+    Midi {
+        #[serde(default)]
+        notes: BTreeMap<Id, Note>,
+    },
 }
 
 /// An audio file, identified by the SHA-256 of its bytes. The same file
@@ -140,6 +249,7 @@ impl Project {
             }],
             tracks: BTreeMap::new(),
             assets: BTreeMap::new(),
+            master: Master::default(),
         }
     }
 
@@ -173,6 +283,7 @@ impl Project {
             .flat_map(|t| t.clips.iter())
             .filter(|(_, c)| match &c.source {
                 ClipSource::Audio { asset_id } => !self.assets.contains_key(asset_id),
+                ClipSource::Midi { .. } => false,
             })
             .map(|(id, _)| id)
             .collect()
@@ -233,6 +344,44 @@ mod tests {
 
         let round: Project = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
         assert_eq!(round, p);
+    }
+
+    #[test]
+    fn parses_schema_3_mixer_and_midi() {
+        // The shape doc.ts writes for an instrument track feeding a bus.
+        let json = r##"{
+            "meta": { "name": "Song", "ticksPerQuarter": 960, "schemaVersion": 3 },
+            "tempoMap": [ { "tick": 0, "bpm": 120, "timeSig": [4, 4] } ],
+            "tracks": {
+                "k": {
+                    "name": "Keys", "kind": "instrument", "color": "#fff", "order": 1,
+                    "volumeDb": 0, "pan": 0, "mute": false, "solo": false, "output": "b",
+                    "sends": { "s": { "target": "b", "levelDb": -6, "preFader": true } },
+                    "inserts": { "i": { "order": 1, "kind": "eq", "bypass": false, "params": { "lowGain": 3 } } },
+                    "instrument": { "kind": "synth", "params": { "cutoff": 800 } },
+                    "clips": { "c": { "startTick": 0, "lengthTicks": 3840, "offsetTicks": 0, "gainDb": 0,
+                        "source": { "kind": "midi", "notes": {
+                            "n": { "pitch": 60, "startTick": 0, "lengthTicks": 480, "velocity": 100 } } } } }
+                },
+                "b": { "name": "Bus", "kind": "bus", "color": "#fff", "order": 2, "volumeDb": 0,
+                       "pan": 0, "mute": false, "solo": false, "output": null, "clips": {} }
+            },
+            "assets": {},
+            "master": { "volumeDb": -1, "inserts": {} }
+        }"##;
+        let p: Project = serde_json::from_str(json).unwrap();
+        let k = &p.tracks["k"];
+        assert_eq!(k.kind, TrackKind::Instrument);
+        assert_eq!(k.output.as_deref(), Some("b"));
+        assert!(k.sends["s"].pre_fader);
+        assert_eq!(k.inserts["i"].params["lowGain"], 3.0);
+        let ClipSource::Midi { notes } = &k.clips["c"].source else {
+            panic!("midi clip")
+        };
+        assert_eq!(notes["n"].pitch, 60.0);
+        assert_eq!(p.tracks["b"].output, None);
+        assert_eq!(p.master.volume_db, -1.0);
+        assert!(p.dangling_clips().is_empty());
     }
 
     #[test]

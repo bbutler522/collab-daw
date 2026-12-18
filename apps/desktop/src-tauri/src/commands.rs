@@ -3,15 +3,16 @@
 use crate::state::{ActiveTake, AppState, AudioInfo, Input, InputStatus, TakeTarget};
 use daw_assets::{AssetCache, AssetClient, Uploaded};
 use daw_engine::input_device::{self, InputDeviceInfo};
+use daw_engine::midi_input::{self, MidiInputInfo};
 use daw_engine::recording::{self, RecordMarks};
-use daw_engine::{Engine, Peaks};
-use daw_model::{Asset, Project};
+use daw_engine::{Engine, MidiEvent, Peaks};
+use daw_model::{Asset, Note, Project};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::State;
+use tauri::{Manager, State};
 
 type CmdResult<T> = Result<T, String>;
 
@@ -225,47 +226,57 @@ pub fn set_metronome(state: State<'_, AppState>, enabled: bool, volume: f32) -> 
         .map_err(err)
 }
 
-/// Starts recording onto `targets` at the playhead, after `count_in_bars`
-/// of clicks if the transport is stopped. `offset_ms` is added to the
-/// measured latency.
+/// Starts recording at the playhead, after `count_in_bars` of clicks if
+/// the transport is stopped: audio from the open input onto `targets`, and
+/// live MIDI onto the instrument tracks in `midi_targets`. `offset_ms` is
+/// added to the measured latency.
 #[tauri::command]
 pub fn start_recording(
     state: State<'_, AppState>,
     targets: Vec<TakeTarget>,
+    midi_targets: Vec<String>,
     count_in_bars: u32,
     offset_ms: f64,
 ) -> CmdResult<()> {
-    if targets.is_empty() {
+    if targets.is_empty() && midi_targets.is_empty() {
         return Err("arm a track to record".into());
     }
     let mut take = state.take();
     if take.is_some() {
         return Err("already recording".into());
     }
-    let channels = match state.input().as_ref() {
-        Some(input) => usize::from(input.status.channels),
-        None => return Err("choose an audio input first".into()),
+    let raw_path = if targets.is_empty() {
+        None
+    } else {
+        let channels = match state.input().as_ref() {
+            Some(input) => usize::from(input.status.channels),
+            None => return Err("choose an audio input first".into()),
+        };
+        if let Some(t) = targets
+            .iter()
+            .find(|t| t.channels.iter().any(|&c| c >= channels))
+        {
+            return Err(format!("{}: input channel not on this device", t.name));
+        }
+        std::fs::create_dir_all(&state.takes_dir).map_err(err)?;
+        Some(state.takes_dir.join(format!("take-{}.raw", unique())))
     };
-    if let Some(t) = targets
-        .iter()
-        .find(|t| t.channels.iter().any(|&c| c >= channels))
-    {
-        return Err(format!("{}: input channel not on this device", t.name));
-    }
-    std::fs::create_dir_all(&state.takes_dir).map_err(err)?;
-    let raw_path = state.takes_dir.join(format!("take-{}.raw", unique()));
 
     let mut engine = state.engine();
     // The recorder starts first, from the current input frame, so the
     // frame the audio thread marks as the start is always in the file.
-    let from = engine.input().captured_frames.load(Ordering::Acquire);
-    state.recorder.start(from, raw_path.clone()).map_err(err)?;
+    if let Some(raw_path) = &raw_path {
+        let from = engine.input().captured_frames.load(Ordering::Acquire);
+        state.recorder.start(from, raw_path.clone()).map_err(err)?;
+    }
     let count_in = engine.count_in(count_in_bars);
     let started_before = match engine.record(count_in) {
         Ok(n) => n,
         Err(e) => {
-            let _ = state.recorder.stop(0, Duration::ZERO);
-            let _ = std::fs::remove_file(&raw_path);
+            if let Some(raw_path) = &raw_path {
+                let _ = state.recorder.stop(0, Duration::ZERO);
+                let _ = std::fs::remove_file(raw_path);
+            }
             return Err(err(e));
         }
     };
@@ -273,6 +284,7 @@ pub fn start_recording(
         started_before,
         raw_path,
         targets,
+        midi_targets,
         offset_ms,
     });
     Ok(())
@@ -288,36 +300,80 @@ pub struct RecordedTake {
     length_ticks: i64,
 }
 
-/// Stops recording (and the transport, with `pause`) and turns the take
-/// into one FLAC asset per target. Returns nothing if recording never got
-/// past the count-in.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordedMidiTake {
+    track_id: String,
+    start_tick: i64,
+    length_ticks: i64,
+    notes: Vec<Note>,
+}
+
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StoppedTakes {
+    audio: Vec<RecordedTake>,
+    midi: Vec<RecordedMidiTake>,
+}
+
+/// Stops recording (and the transport, with `pause`). Audio becomes one
+/// FLAC asset per audio target; live MIDI becomes a clip per instrument
+/// target. Returns nothing if recording never got past the count-in.
 #[tauri::command]
-pub async fn stop_recording(
-    state: State<'_, AppState>,
-    pause: bool,
-) -> CmdResult<Vec<RecordedTake>> {
+pub async fn stop_recording(state: State<'_, AppState>, pause: bool) -> CmdResult<StoppedTakes> {
     let Some(take) = state.take().take() else {
-        return Ok(Vec::new());
+        return Ok(StoppedTakes::default());
     };
     let rate = state.info.sample_rate;
-    let (marks, latency, tempo) = {
+    let discard_raw = |state: &State<'_, AppState>| {
+        if let Some(path) = &take.raw_path {
+            let _ = state.recorder.stop(0, Duration::ZERO);
+            let _ = std::fs::remove_file(path);
+        }
+    };
+    let (marks, latency, output_latency, tempo, midi_events) = {
         let mut engine = state.engine();
         let marks = engine.finish_recording(take.started_before, pause);
         let latency = i64::from(engine.measured_latency_frames())
             + (take.offset_ms * f64::from(rate) / 1000.0).round() as i64;
-        (marks, latency, engine.tempo())
+        let output_latency = i64::from(engine.output_latency_frames())
+            + (take.offset_ms * f64::from(rate) / 1000.0).round() as i64;
+        let midi = engine.take_recorded_midi();
+        (marks, latency, output_latency, engine.tempo(), midi)
     };
     let marks: Option<RecordMarks> = match marks {
         Ok(m) => m,
         Err(e) => {
-            let _ = state.recorder.stop(0, Duration::ZERO);
+            discard_raw(&state);
             return Err(err(e));
         }
     };
     let Some(marks) = marks else {
-        let _ = state.recorder.stop(0, Duration::ZERO);
-        let _ = std::fs::remove_file(&take.raw_path);
-        return Ok(Vec::new());
+        discard_raw(&state);
+        return Ok(StoppedTakes::default());
+    };
+
+    let mut results = StoppedTakes::default();
+    if let Some(midi) = daw_engine::midi::midi_take(
+        &midi_events,
+        marks.start_frame,
+        marks.stop_frame,
+        output_latency.max(0) as u64,
+        &tempo,
+        rate,
+    ) {
+        for track_id in &take.midi_targets {
+            results.midi.push(RecordedMidiTake {
+                track_id: track_id.clone(),
+                start_tick: midi.start_tick,
+                length_ticks: midi.length_ticks,
+                notes: midi.notes.clone(),
+            });
+        }
+    }
+
+    let Some(_) = &take.raw_path else {
+        return Ok(results);
     };
     // Wait for the input that lines up with the last recorded frame.
     let until = marks.start_input_frame as i64
@@ -338,10 +394,9 @@ pub async fn stop_recording(
     let Some(plan) = recording::plan_take(marks, latency, raw.first_input_frame, &tempo, rate)
     else {
         let _ = std::fs::remove_file(&raw.path);
-        return Ok(Vec::new());
+        return Ok(results);
     };
 
-    let mut results = Vec::new();
     for target in &take.targets {
         let flac = state.takes_dir.join(format!("take-{}.flac", unique()));
         let (raw_c, flac_c, channels, cache) = (
@@ -359,7 +414,7 @@ pub async fn stop_recording(
         .await
         .map_err(err)??;
         let loaded = decode_into_engine(&state, cached, target.name.clone()).await?;
-        results.push(RecordedTake {
+        results.audio.push(RecordedTake {
             track_id: target.track_id.clone(),
             asset: loaded.asset,
             peaks: loaded.peaks,
@@ -369,6 +424,53 @@ pub async fn stop_recording(
     }
     let _ = std::fs::remove_file(&raw.path);
     Ok(results)
+}
+
+// ------------------------------------------------------------------ MIDI
+
+#[tauri::command]
+pub fn list_midi_inputs() -> Vec<MidiInputInfo> {
+    midi_input::list_midi_inputs()
+}
+
+/// Opens a MIDI input by port name (`None` closes it). Its notes play the
+/// MIDI target track and are recorded onto armed instrument tracks.
+#[tauri::command]
+pub fn set_midi_input(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: Option<String>,
+) -> CmdResult<Option<MidiInputInfo>> {
+    let mut current = state.midi_input();
+    *current = None;
+    let Some(id) = id else {
+        return Ok(None);
+    };
+    let handle = midi_input::open_midi_input(&id, move |event| {
+        let _ = app.state::<AppState>().engine().midi(event);
+    })
+    .map_err(err)?;
+    *current = Some(handle);
+    drop(current);
+    Ok(state.midi_input_status())
+}
+
+/// A note from the on-screen or computer keyboard. Velocity 0 is note-off.
+#[tauri::command]
+pub fn midi_note(state: State<'_, AppState>, pitch: u8, velocity: u8) -> CmdResult<()> {
+    state
+        .engine()
+        .midi(MidiEvent {
+            pitch: pitch.min(127),
+            velocity: velocity.min(127),
+        })
+        .map_err(err)
+}
+
+/// Chooses the instrument track that live notes play (`None` for none).
+#[tauri::command]
+pub fn set_midi_target(state: State<'_, AppState>, track_id: Option<String>) -> CmdResult<()> {
+    state.engine().set_midi_target(track_id).map_err(err)
 }
 
 fn unique() -> String {

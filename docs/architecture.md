@@ -17,13 +17,23 @@ Rust core in the same process that owns the audio device.
 ```
 meta: Y.Map            name, ticksPerQuarter (960), schemaVersion
 tempoMap: Y.Array      { tick, bpm, timeSig }
-tracks: Y.Map<id, Y.Map>   name, kind, color, order, volumeDb, pan, mute, solo,
+tracks: Y.Map<id, Y.Map>   name, kind (audio | instrument | bus), color, order,
+                           volumeDb, pan, mute, solo, output (bus id | null),
                            clips: Y.Map<id, Y.Map>
                              startTick, lengthTicks, offsetTicks, gainDb,
-                             source: { kind: "audio", assetId }
+                             source: Y.Map { kind: "audio", assetId }
+                                   | Y.Map { kind: "midi", notes: Y.Map<id, Y.Map
+                                       { pitch, startTick, lengthTicks, velocity }> }
+                           sends: Y.Map<id, Y.Map { target, levelDb, preFader }>
+                           inserts: Y.Map<id, Y.Map { order, kind, bypass,
+                                                      params: Y.Map<paramId, number> }>
+                           instrument?: Y.Map { kind: "synth", params: Y.Map }
 assets: Y.Map<sha256, Asset>   name, sha256, durationSamples, sampleRate,
                                channels, storageKey ("assets/<sha256>"),
                                peaksKey? ("peaks/<sha256 of the peaks file>")
+master: Y.Map              volumeDb
+masterInserts: Y.Map<id, Y.Map>  same shape as a track's inserts
+versions: Y.Map<id, Version>     name, createdAt, author, project (JSON string)
 ```
 
 - Maps keyed by stable client-generated ids, so concurrent edits to different
@@ -39,6 +49,56 @@ assets: Y.Map<sha256, Asset>   name, sha256, durationSamples, sampleRate,
 - `schemaVersion` 2 made `storageKey` a storage key instead of a local path.
   `migrateJSON` upgrades schema 1 files on open and remembers the old paths
   once, to copy those files into the asset cache.
+
+## Mixer, MIDI and versions (milestone 4)
+
+- **Nested maps all the way down.** Notes, sends, inserts and each effect's
+  parameters are their own `Y.Map` entries, so two people adding notes to
+  one clip, or turning different knobs of one reverb, both win. New tracks
+  get their `sends` and `inserts` maps up front; tracks from schema 2 get
+  them on first use (two people doing that to the same old track at the
+  same instant could lose one of the two first edits; rare and recoverable).
+  The master's inserts are a top-level map for the same reason.
+- **Inserts are ordered by a fractional `order` key** like tracks, not by an
+  array, so concurrent reorders don't duplicate or drop slots. The doc's
+  sketch had a separate top-level `plugins` map; keeping slots inside their
+  track means deleting a track takes its effects with it.
+- **Device definitions are shared.** `crates/daw-model/devices.json` lists
+  every built-in effect and instrument with parameter ids, ranges and
+  defaults. The UI imports it for its controls; the engine resolves stored
+  parameters against it (missing means default, out of range is clamped,
+  unknown kinds pass audio through), so a project from a newer version still
+  plays.
+- **Render graph.** `Arrangement::compile` orders tracks so sources run
+  first, then buses in dependency order. An edge that would loop (two people
+  routing buses into each other at once) is dropped and that bus goes to the
+  master; the UI only offers routes that don't loop. Per block: each track
+  renders clips or its synth, runs its inserts in place, feeds pre-fader
+  sends, applies fader and pan, feeds post-fader sends and its output.
+  Then the master chain and fader.
+- **State survives recompiles.** Every edit compiles a fresh arrangement
+  with fresh effect and synth instances. When it reaches the audio thread,
+  `adopt_state` swaps the running instances (by insert id and track id) into
+  it, pointer swaps only, and applies the new parameters. Reverb tails and
+  held notes carry through fader moves and note edits.
+- **Synth notes end themselves.** Each clip note carries its end frame, so a
+  new arrangement can never leave a note hanging. Live notes wait for their
+  note-off. Stop and seek release clip notes; live notes keep sounding.
+- **Live MIDI** (midir, or the on-screen and computer keyboard) goes over the
+  command queue to the target track's synth, and plays while stopped. While
+  recording, the audio thread stamps each event with the transport frame and
+  hands it back on a queue; `midi::midi_take` moves events earlier by the
+  output latency and pairs note-ons with note-offs into a clip.
+- **Meters.** Each arrangement has one atomic peak per track and the master;
+  the transport event carries them about 30 times a second.
+- **Versions are JSON snapshots in the document**, not Yjs snapshots. Yjs
+  snapshots need garbage collection off on every client and the server,
+  which grows every document forever; a JSON copy costs about the size of
+  the project per version (audio is never in it), syncs and saves like
+  everything else, and is easy to restore from. Restore rewrites tempo,
+  tracks and master in one undoable transaction, keeps ids so selections
+  survive, only ever adds assets, and saves the current state as a version
+  first. Versions are not in the undo scope.
 
 ## Collaboration (milestone 2)
 
@@ -153,9 +213,9 @@ follows the document directly is still planned; it was not needed for
 milestone 2 because remote edits reach the engine through the same path as
 local ones. `daw-model` types stay the same either way.
 
-Each track renders into its own scratch buffer before fader and pan. That
-is where the insert chain goes: `processor::Processor` is the trait built-in
-effects and hosted VST3/CLAP plugins will implement.
+Each track renders into its own scratch buffer, runs its insert chain in
+place, then fader and pan. `processor::Processor` is the trait the built-in
+effects (`dsp/`) implement and hosted VST3/CLAP plugins will too.
 
 ## Deliberately simple so far
 
@@ -174,3 +234,7 @@ effects and hosted VST3/CLAP plugins will implement.
 | Server storage | One state file per project | Postgres update log with snapshots |
 | Shared transport | Everyone plays independently; others' playheads are shown | Optional follow mode |
 | Project files | JSON snapshot (no edit history) | Yjs updates, with history |
+| Plugin delay compensation | Not needed: built-in effects add no latency | Computed per path once plugins report latency |
+| MIDI | Notes only (no CC, pitch bend or sustain pedal); notes held across the playhead start aren't chased | CC lanes, automation, chase |
+| Versions | Full JSON copy each; restore replaces | Diff preview, compaction |
+| Instruments | One built-in synth | Hosted instrument plugins (M5) |

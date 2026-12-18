@@ -6,7 +6,7 @@
 
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { Asset, Peaks, ProjectJSON } from "../project/types";
+import type { Asset, Note, Peaks, ProjectJSON } from "../project/types";
 
 export interface TransportState {
   playing: boolean;
@@ -24,6 +24,8 @@ export interface TransportState {
   inputPeakR: number;
   /** Output plus input latency the devices report. */
   latencyMs: number;
+  /** Peak level per track id (and "master") since the last update. */
+  meters: Record<string, number>;
 }
 
 export const STOPPED: TransportState = {
@@ -39,6 +41,7 @@ export const STOPPED: TransportState = {
   inputPeakL: 0,
   inputPeakR: 0,
   latencyMs: 0,
+  meters: {},
 };
 
 export interface InputDevice {
@@ -70,6 +73,24 @@ export interface RecordedTake {
   peaks: Peaks;
   startTick: number;
   lengthTicks: number;
+}
+
+export interface RecordedMidiTake {
+  trackId: string;
+  startTick: number;
+  lengthTicks: number;
+  notes: Note[];
+}
+
+export interface StoppedTakes {
+  audio: RecordedTake[];
+  midi: RecordedMidiTake[];
+}
+
+export interface MidiInput {
+  /** The port name. */
+  id: string;
+  name: string;
 }
 
 export interface AudioInfo {
@@ -112,10 +133,25 @@ export interface EngineBridge {
   /** Opens an input; null closes it. */
   setInputDevice(id: string | null): Promise<InputStatus | null>;
   setMetronome(enabled: boolean, volume: number): Promise<void>;
-  /** Records onto `targets` from the playhead, after a count-in if stopped. */
-  startRecording(targets: TakeTarget[], countInBars: number, offsetMs: number): Promise<void>;
+  /**
+   * Records audio onto `targets` and live MIDI onto the instrument tracks
+   * in `midiTargets`, from the playhead, after a count-in if stopped.
+   */
+  startRecording(
+    targets: TakeTarget[],
+    midiTargets: string[],
+    countInBars: number,
+    offsetMs: number,
+  ): Promise<void>;
   /** Stops recording (and the transport, with `pause`); returns the takes. */
-  stopRecording(pause: boolean): Promise<RecordedTake[]>;
+  stopRecording(pause: boolean): Promise<StoppedTakes>;
+  listMidiInputs(): Promise<MidiInput[]>;
+  /** Opens a MIDI input by port name; null closes it. */
+  setMidiInput(id: string | null): Promise<MidiInput | null>;
+  /** Plays (velocity > 0) or releases a note on the MIDI target track. */
+  midiNote(pitch: number, velocity: number): Promise<void>;
+  /** The instrument track live notes play. */
+  setMidiTarget(trackId: string | null): Promise<void>;
   updateProject(project: ProjectJSON): Promise<void>;
   play(): Promise<void>;
   pause(): Promise<void>;
@@ -139,9 +175,13 @@ const tauriBridge: EngineBridge = {
   listInputDevices: () => invoke("list_input_devices"),
   setInputDevice: (id) => invoke("set_input_device", { id }),
   setMetronome: (enabled, volume) => invoke("set_metronome", { enabled, volume }),
-  startRecording: (targets, countInBars, offsetMs) =>
-    invoke("start_recording", { targets, countInBars, offsetMs }),
+  startRecording: (targets, midiTargets, countInBars, offsetMs) =>
+    invoke("start_recording", { targets, midiTargets, countInBars, offsetMs }),
   stopRecording: (pause) => invoke("stop_recording", { pause }),
+  listMidiInputs: () => invoke("list_midi_inputs"),
+  setMidiInput: (id) => invoke("set_midi_input", { id }),
+  midiNote: (pitch, velocity) => invoke("midi_note", { pitch, velocity }),
+  setMidiTarget: (trackId) => invoke("set_midi_target", { trackId }),
   updateProject: (project) => invoke("update_project", { project }),
   play: () => invoke("play"),
   pause: () => invoke("pause"),
@@ -172,7 +212,11 @@ function browserBridge(): EngineBridge {
     setInputDevice: unavailable,
     setMetronome: async () => {},
     startRecording: unavailable,
-    stopRecording: async () => [],
+    stopRecording: async () => ({ audio: [], midi: [] }),
+    listMidiInputs: async () => [],
+    setMidiInput: unavailable,
+    midiNote: async () => {},
+    setMidiTarget: async () => {},
     updateProject: async () => {},
     play: async () => {
       if (!playing) {

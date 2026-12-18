@@ -19,10 +19,16 @@
 pub mod arrangement;
 pub mod audio;
 pub mod decode;
+pub mod dsp;
 mod engine;
 pub mod input;
 #[cfg(feature = "device")]
 pub mod input_device;
+pub mod midi;
+#[cfg(feature = "device")]
+pub mod midi_input;
+#[cfg(test)]
+mod mixer_tests;
 pub mod null_output;
 #[cfg(feature = "device")]
 pub mod output;
@@ -36,4 +42,4 @@ pub use arrangement::Arrangement;
 pub use audio::AudioData;
 pub use engine::{Engine, EngineError, PreparedAsset};
 pub use peaks::Peaks;
-pub use renderer::{CountIn, Renderer, TransportState};
+pub use renderer::{CountIn, MidiEvent, RecordedMidi, Renderer, TransportState};

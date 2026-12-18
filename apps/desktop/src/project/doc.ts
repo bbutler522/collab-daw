@@ -11,20 +11,33 @@
 // Layout (see the architecture doc, "Project data model"):
 //   meta: Y.Map            name, ticksPerQuarter, schemaVersion
 //   tempoMap: Y.Array      { tick, bpm, timeSig }
-//   tracks: Y.Map<id, Y.Map>   track fields + clips: Y.Map<id, Y.Map>
+//   tracks: Y.Map<id, Y.Map>   track fields + clips, sends, inserts and
+//                              instrument as nested Y.Maps (a MIDI clip's
+//                              notes too), so concurrent edits to different
+//                              notes, knobs or sends all merge
 //   assets: Y.Map<id, Asset>   keyed by sha256
+//   master: Y.Map              volumeDb
+//   masterInserts: Y.Map       the master's effects (top level, so two
+//                              people adding the first one can't clash)
+//   versions: Y.Map<id, Version>  saved snapshots; not part of undo
 
 import * as Y from "yjs";
 import {
   type Asset,
   type Clip,
   type Id,
+  type Insert,
+  type Note,
   type ProjectJSON,
+  type Send,
   type TempoPoint,
   type Track,
+  type TrackKind,
+  type Version,
   SCHEMA_VERSION,
   TICKS_PER_QUARTER,
 } from "./types";
+import { defaultParams } from "./devices";
 
 /** Transaction origin for this user's edits; the undo manager tracks it. */
 export const LOCAL_ORIGIN = "local-user";
@@ -51,6 +64,9 @@ const meta = (doc: Y.Doc) => doc.getMap<unknown>("meta");
 const tempoMap = (doc: Y.Doc) => doc.getArray<TempoPoint>("tempoMap");
 const tracks = (doc: Y.Doc) => doc.getMap<Y.Map<unknown>>("tracks");
 const assets = (doc: Y.Doc) => doc.getMap<Asset>("assets");
+const master = (doc: Y.Doc) => doc.getMap<unknown>("master");
+const masterInserts = (doc: Y.Doc) => doc.getMap<Y.Map<unknown>>("masterInserts");
+const versions = (doc: Y.Doc) => doc.getMap<Version>("versions");
 
 function trackMap(doc: Y.Doc, trackId: Id): Y.Map<unknown> {
   const t = tracks(doc).get(trackId);
@@ -62,10 +78,30 @@ function clipsOf(track: Y.Map<unknown>): Y.Map<Y.Map<unknown>> {
   return track.get("clips") as Y.Map<Y.Map<unknown>>;
 }
 
+const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v) && !(v instanceof Y.AbstractType);
+
+/** Converts nested plain objects into nested Y.Maps (arrays stay values). */
 function toYMap(obj: object): Y.Map<unknown> {
   const m = new Y.Map<unknown>();
-  for (const [k, v] of Object.entries(obj)) m.set(k, v);
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined) m.set(k, isPlainObject(v) ? toYMap(v) : v);
+  }
   return m;
+}
+
+/**
+ * A nested map of a track, created if missing. Tracks made before schema 3
+ * lack them; new tracks get them up front so two people never race to
+ * create the same one.
+ */
+function childMap<T = Y.Map<unknown>>(parent: Y.Map<unknown>, key: string): Y.Map<T> {
+  let m = parent.get(key);
+  if (!(m instanceof Y.Map)) {
+    m = new Y.Map();
+    parent.set(key, m);
+  }
+  return m as Y.Map<T>;
 }
 
 function edit<T>(doc: Y.Doc, fn: () => T): T {
@@ -98,6 +134,7 @@ export function initProjectDoc(doc: Y.Doc, name = "Untitled") {
     meta(doc).set("ticksPerQuarter", TICKS_PER_QUARTER);
     meta(doc).set("schemaVersion", SCHEMA_VERSION);
     tempoMap(doc).push([{ tick: 0, bpm: 120, timeSig: [4, 4] }]);
+    master(doc).set("volumeDb", 0);
   });
 }
 
@@ -116,6 +153,10 @@ export function docToJSON(doc: Y.Doc): ProjectJSON {
     tempoMap: tempo.length > 0 ? tempo : DEFAULT_TEMPO,
     tracks: tracks(doc).toJSON() as Record<Id, Track>,
     assets: assets(doc).toJSON() as Record<Id, Asset>,
+    master: {
+      volumeDb: (master(doc).get("volumeDb") as number | undefined) ?? 0,
+      inserts: masterInserts(doc).toJSON() as Record<Id, Insert>,
+    },
   };
 }
 
@@ -141,12 +182,19 @@ export function migrateJSON(json: ProjectJSON): LoadedProject["legacyPaths"] {
       json.assets[id] = { ...a, storageKey: storageKeyFor(a.sha256) };
     }
   }
+  // 3 only added optional fields.
+  json.master ??= { volumeDb: 0, inserts: {} };
   json.meta = { ...json.meta, schemaVersion: SCHEMA_VERSION };
   return legacyPaths;
 }
 
+/** A track as a Y.Map, with every nested map present. */
+function trackToY(t: Track): Y.Map<unknown> {
+  return toYMap({ ...t, clips: t.clips ?? {}, sends: t.sends ?? {}, inserts: t.inserts ?? {} });
+}
+
 /** Builds a fresh document from a saved snapshot, migrating old schemas. */
-export function docFromJSON(saved: ProjectJSON): LoadedProject {
+export function docFromJSON(saved: ProjectJSON, savedVersions: Record<Id, Version> = {}): LoadedProject {
   const json: ProjectJSON = structuredClone(saved);
   const legacyPaths = migrateJSON(json);
   const doc = new Y.Doc();
@@ -154,20 +202,16 @@ export function docFromJSON(saved: ProjectJSON): LoadedProject {
     for (const [k, v] of Object.entries(json.meta)) meta(doc).set(k, v);
     tempoMap(doc).push(json.tempoMap);
     for (const [id, a] of Object.entries(json.assets)) assets(doc).set(id, a);
-    for (const [id, t] of Object.entries(json.tracks)) {
-      const { clips, ...fields } = t;
-      const tm = toYMap(fields);
-      const cm = new Y.Map<Y.Map<unknown>>();
-      for (const [cid, c] of Object.entries(clips)) cm.set(cid, toYMap(c));
-      tm.set("clips", cm);
-      tracks(doc).set(id, tm);
-    }
+    for (const [id, t] of Object.entries(json.tracks)) tracks(doc).set(id, trackToY(t));
+    master(doc).set("volumeDb", json.master.volumeDb);
+    for (const [id, ins] of Object.entries(json.master.inserts)) masterInserts(doc).set(id, toYMap(ins));
+    for (const [id, v] of Object.entries(savedVersions)) versions(doc).set(id, v);
   });
   return { doc, legacyPaths };
 }
 
 export function createUndoManager(doc: Y.Doc): Y.UndoManager {
-  return new Y.UndoManager([meta(doc), tempoMap(doc), tracks(doc), assets(doc)], {
+  return new Y.UndoManager([meta(doc), tempoMap(doc), tracks(doc), assets(doc), master(doc), masterInserts(doc)], {
     trackedOrigins: new Set([LOCAL_ORIGIN]),
     captureTimeout: 300,
   });
@@ -192,29 +236,37 @@ export function setTempo(doc: Y.Doc, bpm: number) {
 
 // ----------------------------------------------------------------- tracks
 
+const KIND_NAMES: Record<TrackKind, string> = { audio: "Track", instrument: "Instrument", bus: "Bus" };
+
 export function addTrack(doc: Y.Doc, fields: Partial<Omit<Track, "clips">> = {}): Id {
   return edit(doc, () => {
     const existing = Object.values(tracks(doc).toJSON() as Record<Id, Track>);
     const order = existing.reduce((m, t) => Math.max(m, t.order), 0) + 1;
     const id = newId();
-    const tm = toYMap({
-      name: `Track ${existing.length + 1}`,
-      kind: "audio",
+    const kind = fields.kind ?? "audio";
+    const sameKind = existing.filter((t) => t.kind === kind).length;
+    const track: Track = {
+      name: `${KIND_NAMES[kind]} ${sameKind + 1}`,
+      kind,
       color: TRACK_COLORS[existing.length % TRACK_COLORS.length],
       order,
       volumeDb: 0,
       pan: 0,
       mute: false,
       solo: false,
+      clips: {},
+      output: null,
+      sends: {},
+      inserts: {},
+      ...(kind === "instrument" ? { instrument: { kind: "synth", params: defaultParams("synth") } } : {}),
       ...fields,
-    });
-    tm.set("clips", new Y.Map());
-    tracks(doc).set(id, tm);
+    };
+    tracks(doc).set(id, trackToY(track));
     return id;
   });
 }
 
-type TrackFields = Omit<Track, "clips" | "kind">;
+type TrackFields = Omit<Track, "clips" | "kind" | "sends" | "inserts" | "instrument">;
 
 export function updateTrack(doc: Y.Doc, trackId: Id, patch: Partial<TrackFields>) {
   edit(doc, () => {
@@ -224,8 +276,277 @@ export function updateTrack(doc: Y.Doc, trackId: Id, patch: Partial<TrackFields>
 }
 
 export function removeTrack(doc: Y.Doc, trackId: Id) {
-  edit(doc, () => tracks(doc).delete(trackId));
+  edit(doc, () => {
+    tracks(doc).delete(trackId);
+    // Nothing keeps feeding a deleted bus.
+    for (const t of tracks(doc).values()) {
+      if (t.get("output") === trackId) t.set("output", null);
+      const sends = t.get("sends");
+      if (sends instanceof Y.Map) {
+        for (const [sid, s] of [...sends.entries()]) {
+          if ((s as Y.Map<unknown>).get("target") === trackId) sends.delete(sid);
+        }
+      }
+    }
+  });
 }
+
+// ------------------------------------------------------------------ mixer
+
+/** Bus ids `trackId` can feed without making a loop. */
+export function routableBuses(project: ProjectJSON, trackId: Id): Id[] {
+  // Every bus that (transitively) feeds trackId would loop.
+  const feeds = (id: Id): Id[] => {
+    const t = project.tracks[id];
+    if (!t) return [];
+    return [t.output ?? null, ...Object.values(t.sends ?? {}).map((s) => s.target)].filter(
+      (x): x is Id => !!x && project.tracks[x]?.kind === "bus",
+    );
+  };
+  const reaches = (from: Id, to: Id, seen = new Set<Id>()): boolean => {
+    if (from === to) return true;
+    if (seen.has(from)) return false;
+    seen.add(from);
+    return feeds(from).some((n) => reaches(n, to, seen));
+  };
+  return Object.entries(project.tracks)
+    .filter(([id, t]) => t.kind === "bus" && id !== trackId && !reaches(id, trackId))
+    .sort(([a, ta], [b, tb]) => ta.order - tb.order || a.localeCompare(b))
+    .map(([id]) => id);
+}
+
+export function setTrackOutput(doc: Y.Doc, trackId: Id, busId: Id | null) {
+  edit(doc, () => trackMap(doc, trackId).set("output", busId));
+}
+
+export function addSend(doc: Y.Doc, trackId: Id, target: Id, levelDb = -6): Id {
+  return edit(doc, () => {
+    const id = newId();
+    const send: Send = { target, levelDb, preFader: false };
+    childMap(trackMap(doc, trackId), "sends").set(id, toYMap(send));
+    return id;
+  });
+}
+
+export function updateSend(doc: Y.Doc, trackId: Id, sendId: Id, patch: Partial<Send>) {
+  edit(doc, () => {
+    const s = childMap(trackMap(doc, trackId), "sends").get(sendId);
+    if (!s) return;
+    for (const [k, v] of Object.entries(patch)) s.set(k, v);
+  });
+}
+
+export function removeSend(doc: Y.Doc, trackId: Id, sendId: Id) {
+  edit(doc, () => childMap(trackMap(doc, trackId), "sends").delete(sendId));
+}
+
+/** Where an insert lives: a track's chain, or the master's (`null`). */
+export type ChainOwner = Id | null;
+
+function insertsOf(doc: Y.Doc, owner: ChainOwner): Y.Map<Y.Map<unknown>> {
+  return owner === null ? masterInserts(doc) : childMap(trackMap(doc, owner), "inserts");
+}
+
+/** Adds a built-in effect at the end of a chain. */
+export function addInsert(doc: Y.Doc, owner: ChainOwner, kind: string): Id {
+  return edit(doc, () => {
+    const chain = insertsOf(doc, owner);
+    const last = [...chain.values()].reduce((m, i) => Math.max(m, i.get("order") as number), 0);
+    const id = newId();
+    const ins: Insert = { order: last + 1, kind, bypass: false, params: defaultParams(kind) };
+    chain.set(id, toYMap(ins));
+    return id;
+  });
+}
+
+export function setInsertParam(doc: Y.Doc, owner: ChainOwner, insertId: Id, param: string, value: number) {
+  edit(doc, () => {
+    const ins = insertsOf(doc, owner).get(insertId);
+    if (ins) childMap<number>(ins, "params").set(param, value);
+  });
+}
+
+export function setInsertBypass(doc: Y.Doc, owner: ChainOwner, insertId: Id, bypass: boolean) {
+  edit(doc, () => insertsOf(doc, owner).get(insertId)?.set("bypass", bypass));
+}
+
+export function removeInsert(doc: Y.Doc, owner: ChainOwner, insertId: Id) {
+  edit(doc, () => insertsOf(doc, owner).delete(insertId));
+}
+
+/** Moves an insert one place earlier (-1) or later (+1) in its chain. */
+export function moveInsert(doc: Y.Doc, owner: ChainOwner, insertId: Id, dir: -1 | 1) {
+  edit(doc, () => {
+    const chain = insertsOf(doc, owner);
+    const sorted = [...chain.entries()]
+      .map(([id, m]) => ({ id, order: m.get("order") as number }))
+      .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+    const i = sorted.findIndex((x) => x.id === insertId);
+    const j = i + dir;
+    if (i < 0 || j < 0 || j >= sorted.length) return;
+    // A fractional key between the neighbours on the far side, so a
+    // concurrent move elsewhere in the chain doesn't collide.
+    const beyond = sorted[j + dir];
+    const target = sorted[j].order;
+    const order = beyond ? (target + beyond.order) / 2 : target + dir;
+    chain.get(insertId)?.set("order", order);
+  });
+}
+
+export function setMasterVolume(doc: Y.Doc, volumeDb: number) {
+  edit(doc, () => master(doc).set("volumeDb", volumeDb));
+}
+
+export function setInstrumentParam(doc: Y.Doc, trackId: Id, param: string, value: number) {
+  edit(doc, () => {
+    const t = trackMap(doc, trackId);
+    let inst = t.get("instrument");
+    if (!(inst instanceof Y.Map)) {
+      inst = toYMap({ kind: "synth", params: defaultParams("synth") });
+      t.set("instrument", inst);
+    }
+    childMap<number>(inst as Y.Map<unknown>, "params").set(param, value);
+  });
+}
+
+// ------------------------------------------------------------------- MIDI
+
+/** Adds an empty (or pre-filled) MIDI clip. Returns its id. */
+export function addMidiClip(
+  doc: Y.Doc,
+  trackId: Id,
+  startTick: number,
+  lengthTicks: number,
+  notes: Note[] = [],
+): Id {
+  const noteMap = Object.fromEntries(notes.map((n) => [newId(), n]));
+  return addClip(doc, trackId, {
+    startTick,
+    lengthTicks,
+    offsetTicks: 0,
+    gainDb: 0,
+    source: { kind: "midi", notes: noteMap },
+  });
+}
+
+function notesOf(doc: Y.Doc, trackId: Id, clipId: Id): Y.Map<Y.Map<unknown>> | null {
+  const c = clipsOf(trackMap(doc, trackId)).get(clipId);
+  const src = c?.get("source");
+  return src instanceof Y.Map && src.get("kind") === "midi" ? childMap(src, "notes") : null;
+}
+
+export function addNote(doc: Y.Doc, trackId: Id, clipId: Id, note: Note): Id {
+  return edit(doc, () => {
+    const id = newId();
+    notesOf(doc, trackId, clipId)?.set(id, toYMap(note));
+    return id;
+  });
+}
+
+export function updateNote(doc: Y.Doc, trackId: Id, clipId: Id, noteId: Id, patch: Partial<Note>) {
+  edit(doc, () => {
+    const n = notesOf(doc, trackId, clipId)?.get(noteId);
+    if (!n) return;
+    for (const [k, v] of Object.entries(patch)) n.set(k, v);
+  });
+}
+
+export function removeNotes(doc: Y.Doc, trackId: Id, clipId: Id, noteIds: Id[]) {
+  edit(doc, () => {
+    const notes = notesOf(doc, trackId, clipId);
+    for (const id of noteIds) notes?.delete(id);
+  });
+}
+
+/** A recorded MIDI take: where its clip goes and what was played. */
+export interface MidiTakeClip {
+  trackId: Id;
+  startTick: number;
+  lengthTicks: number;
+  notes: Note[];
+}
+
+/** Adds recorded MIDI takes as clips, in one undo step. */
+export function addMidiTakes(doc: Y.Doc, takes: MidiTakeClip[]): { trackId: Id; clipId: Id }[] {
+  return edit(doc, () =>
+    takes
+      .filter((t) => tracks(doc).has(t.trackId))
+      .map((t) => ({
+        trackId: t.trackId,
+        clipId: addMidiClip(doc, t.trackId, t.startTick, t.lengthTicks, t.notes),
+      })),
+  );
+}
+
+// --------------------------------------------------------------- versions
+
+export function listVersions(doc: Y.Doc): [Id, Version][] {
+  return [...versions(doc).entries()].sort(([, a], [, b]) => b.createdAt - a.createdAt);
+}
+
+/**
+ * Saves the project as it is now under `name`. Versions live in the
+ * document, so everyone in a shared project sees and can restore them, and
+ * they're saved in the project file. Saving isn't undoable.
+ */
+export function saveVersion(doc: Y.Doc, name: string, author: string): Id {
+  const id = newId();
+  const version: Version = {
+    name: name.trim() || "Untitled version",
+    createdAt: Date.now(),
+    author,
+    project: JSON.stringify(docToJSON(doc)),
+  };
+  doc.transact(() => versions(doc).set(id, version));
+  return id;
+}
+
+export function deleteVersion(doc: Y.Doc, id: Id) {
+  doc.transact(() => versions(doc).delete(id));
+}
+
+/** The project a version holds, migrated to the current schema. */
+export function versionProject(doc: Y.Doc, id: Id): ProjectJSON | null {
+  const v = versions(doc).get(id);
+  if (!v) return null;
+  const json = JSON.parse(v.project) as ProjectJSON;
+  migrateJSON(json);
+  return json;
+}
+
+/**
+ * Puts the project back the way a version had it: tempo, tracks, clips,
+ * notes and mixer. The current state is saved as a version first, and the
+ * restore is one undo step for whoever did it. Assets are only ever added,
+ * so audio used since stays available. Track and clip ids are kept, so
+ * collaborators' selections survive.
+ */
+export function restoreVersion(doc: Y.Doc, id: Id, author: string): boolean {
+  const v = versions(doc).get(id);
+  const json = versionProject(doc, id);
+  if (!v || !json) return false;
+  saveVersion(doc, `Before restoring “${v.name}”`, author);
+  edit(doc, () => {
+    const tm = tempoMap(doc);
+    tm.delete(0, tm.length);
+    tm.push(json.tempoMap);
+    for (const [aid, a] of Object.entries(json.assets)) {
+      if (!assets(doc).has(aid)) assets(doc).set(aid, a);
+    }
+    for (const tid of [...tracks(doc).keys()]) {
+      if (!(tid in json.tracks)) tracks(doc).delete(tid);
+    }
+    for (const [tid, t] of Object.entries(json.tracks)) tracks(doc).set(tid, trackToY(t));
+    master(doc).set("volumeDb", json.master.volumeDb);
+    const mi = masterInserts(doc);
+    for (const iid of [...mi.keys()]) mi.delete(iid);
+    for (const [iid, ins] of Object.entries(json.master.inserts)) mi.set(iid, toYMap(ins));
+  });
+  return true;
+}
+
+/** All saved versions, for writing the project file. */
+export const versionsJSON = (doc: Y.Doc) => versions(doc).toJSON() as Record<Id, Version>;
 
 // ------------------------------------------------------------------ clips
 

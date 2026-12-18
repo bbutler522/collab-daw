@@ -10,6 +10,7 @@ import {
   type AudioInfo,
   type InputStatus,
   type LoadedAudio,
+  type MidiInput,
   type TakeTarget,
   engine,
 } from "./engine/bridge";
@@ -18,6 +19,7 @@ import {
   LOCAL_ORIGIN,
   addAsset,
   addClip,
+  addMidiTakes,
   addTakes,
   addTrack,
   createProjectDoc,
@@ -30,13 +32,18 @@ import {
   setProjectName,
   setTempo,
   splitClip,
+  versionProject,
+  versionsJSON,
 } from "./project/doc";
 import { useProjectDoc } from "./project/useProject";
-import type { Id, Peaks, ProjectJSON } from "./project/types";
+import type { Id, Peaks, ProjectJSON, TrackKind, Version } from "./project/types";
 import { assetSeconds } from "./project/types";
 import { type CollabSettings, CollabPanel } from "./ui/CollabPanel";
 import { DEFAULT_RECORD_SETTINGS, type RecordSettings, RecordPanel } from "./ui/RecordPanel";
+import { Mixer } from "./ui/Mixer";
+import { PianoRoll } from "./ui/PianoRoll";
 import { type LiveTake, type Selection, Timeline } from "./ui/Timeline";
+import { VersionsPanel } from "./ui/VersionsPanel";
 import type { ArmControl } from "./ui/TrackHeader";
 import { Toolbar } from "./ui/Toolbar";
 import {
@@ -54,7 +61,16 @@ const PROJECT_FILE_FORMAT = "collab-daw";
 interface SavedFile {
   format: string;
   project: ProjectJSON;
+  /** Saved versions (milestone 4 and later). */
+  versions?: Record<Id, Version>;
 }
+
+type BottomTab = "mixer" | "editor" | "versions";
+
+/** Computer keys that play notes in Keys mode: a row of white keys with black keys above. */
+const KEY_NOTES: Record<string, number> = {
+  a: 0, w: 1, s: 2, e: 3, d: 4, f: 5, t: 6, g: 7, y: 8, h: 9, u: 10, j: 11, k: 12, o: 13, l: 14, p: 15, ";": 16,
+};
 
 const SETTINGS_KEY = "collab-daw:collab-settings";
 
@@ -104,6 +120,11 @@ export default function App() {
   const [message, setMessage] = useState<string | null>(null);
   const [filePath, setFilePath] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
+  const [bottomTab, setBottomTab] = useState<BottomTab | null>("mixer");
+  const [openClip, setOpenClip] = useState<Selection | null>(null);
+  const [focusedTrack, setFocusedTrack] = useState<Id | null>(null);
+  const [keysMode, setKeysMode] = useState(false);
+  const [keysOctave, setKeysOctave] = useState(4);
 
   // ------------------------------------------------------- collaboration
 
@@ -151,7 +172,17 @@ export default function App() {
     if (selection && !project.tracks[selection.trackId]?.clips[selection.clipId]) {
       setSelection(null);
     }
-  }, [project, selection]);
+    if (openClip && !project.tracks[openClip.trackId]?.clips[openClip.clipId]) {
+      setOpenClip(null);
+    }
+    if (focusedTrack && !project.tracks[focusedTrack]) setFocusedTrack(null);
+  }, [project, selection, openClip, focusedTrack]);
+
+  const openInEditor = useCallback((sel: Selection) => {
+    setOpenClip(sel);
+    setFocusedTrack(sel.trackId);
+    setBottomTab("editor");
+  }, []);
 
   const flash = useCallback((text: string) => {
     setMessage(text);
@@ -265,6 +296,42 @@ export default function App() {
     }
   }, [project.tracks, armed]);
 
+  // MIDI input.
+  const [midiInput, setMidiInput] = useState<MidiInput | null>(null);
+  const [midiError, setMidiError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!engine.native) return;
+    let cancelled = false;
+    engine.setMidiInput(recordSettings.midiInputId).then(
+      (status) => {
+        if (cancelled) return;
+        setMidiInput(status);
+        setMidiError(null);
+      },
+      (e) => {
+        if (cancelled) return;
+        setMidiInput(null);
+        setMidiError(String(e));
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [recordSettings.midiInputId]);
+
+  // Live notes play an armed instrument track, else the focused one.
+  const midiTarget = useMemo(() => {
+    const isInstrument = (id: Id | null | undefined) => !!id && project.tracks[id]?.kind === "instrument";
+    return (
+      [...armed.keys()].find(isInstrument) ??
+      (isInstrument(focusedTrack) ? focusedTrack : null) ??
+      (isInstrument(openClip?.trackId) ? openClip!.trackId : null)
+    );
+  }, [armed, focusedTrack, openClip, project.tracks]);
+  useEffect(() => {
+    void engine.setMidiTarget(midiTarget).catch(() => {});
+  }, [midiTarget]);
+
   const toggleArm = useCallback((trackId: Id) => {
     setArmed((prev) => {
       const next = new Map(prev);
@@ -289,47 +356,59 @@ export default function App() {
   );
 
   const startRecording = useCallback(async () => {
-    if (!input) {
+    let targets = [...armed].filter(([id]) => project.tracks[id] && project.tracks[id].kind !== "bus");
+    if (targets.length === 0) {
+      // Nothing armed: the focused instrument track records MIDI, otherwise
+      // a new audio track records the input.
+      if (focusedTrack && project.tracks[focusedTrack]?.kind === "instrument") {
+        targets = [[focusedTrack, [0]]];
+      } else {
+        if (!input) {
+          flash(inputError ?? "Choose an audio input first (Input, next to the record button).");
+          return;
+        }
+        const count = Object.keys(project.tracks).length;
+        targets = [[addTrack(doc, { name: `Audio ${count + 1}` }), [0]]];
+      }
+      setArmed(new Map(targets));
+    }
+    const midiTargets = targets.filter(([id]) => project.tracks[id]?.kind === "instrument").map(([id]) => id);
+    targets = targets.filter(([id]) => project.tracks[id]?.kind !== "instrument");
+    if (targets.length > 0 && !input) {
       flash(inputError ?? "Choose an audio input first (Input, next to the record button).");
       return;
     }
-    let targets = [...armed].filter(([id]) => project.tracks[id]);
-    if (targets.length === 0) {
-      // Nothing armed: record onto a new track.
-      const count = Object.keys(project.tracks).length;
-      const trackId = addTrack(doc, { name: `Audio ${count + 1}` });
-      targets = [[trackId, [0]]];
-      setArmed(new Map(targets));
-    }
+    const channelCount = input?.channels ?? 1;
     const takeTargets: TakeTarget[] = targets.map(([trackId, channels]) => {
       const track = project.tracks[trackId];
       const n = (track ? Object.keys(track.clips).length : 0) + 1;
       const name = `${track?.name ?? "Audio"} take ${n}.flac`;
-      return { trackId, channels: channels.filter((c) => c < input.channels), name };
+      return { trackId, channels: channels.filter((c) => c < channelCount), name };
     });
     for (const t of takeTargets) if (t.channels.length === 0) t.channels = [0];
     try {
-      await engine.startRecording(takeTargets, recordSettings.countInBars, recordSettings.offsetMs);
-      setTakeTracks(takeTargets.map((t) => t.trackId));
+      await engine.startRecording(takeTargets, midiTargets, recordSettings.countInBars, recordSettings.offsetMs);
+      setTakeTracks([...takeTargets.map((t) => t.trackId), ...midiTargets]);
     } catch (e) {
       flash(`Couldn't record: ${e}`);
     }
-  }, [input, inputError, armed, project.tracks, doc, recordSettings, flash]);
+  }, [input, inputError, armed, focusedTrack, project.tracks, doc, recordSettings, flash]);
 
   const stopRecording = useCallback(
     async (pause: boolean) => {
       setBusy("Saving take…");
       try {
         const takes = await engine.stopRecording(pause);
-        for (const t of takes) {
+        for (const t of takes.audio) {
           rememberAudio({ asset: t.asset, peaks: t.peaks });
           assetSync.markReady(t.asset.sha256);
         }
-        if (takes.length > 0) {
-          const ids = addTakes(doc, takes);
-          const last = ids[ids.length - 1];
-          if (last) setSelection(last);
-        }
+        const ids = [
+          ...(takes.audio.length > 0 ? addTakes(doc, takes.audio) : []),
+          ...(takes.midi.length > 0 ? addMidiTakes(doc, takes.midi) : []),
+        ];
+        const last = ids[ids.length - 1];
+        if (last) setSelection(last);
       } catch (e) {
         flash(`Couldn't save the take: ${e}`);
       } finally {
@@ -573,7 +652,7 @@ export default function App() {
     try {
       const file = JSON.parse(await engine.readProjectFile(path)) as SavedFile;
       if (file.format !== PROJECT_FILE_FORMAT) throw new Error("not a Collab DAW project");
-      const loaded = docFromJSON(file.project);
+      const loaded = docFromJSON(file.project, file.versions);
       switchDoc(loaded.doc, loaded.legacyPaths);
       setFilePath(path);
     } catch (e) {
@@ -593,7 +672,7 @@ export default function App() {
       setProjectName(doc, stripExt(baseName(path)));
     }
     try {
-      const file: SavedFile = { format: PROJECT_FILE_FORMAT, project: docToJSON(doc) };
+      const file: SavedFile = { format: PROJECT_FILE_FORMAT, project: docToJSON(doc), versions: versionsJSON(doc) };
       await engine.writeProjectFile(path, JSON.stringify(file, null, 2));
       setFilePath(path);
       setDirty(false);
@@ -603,7 +682,64 @@ export default function App() {
     }
   }, [doc, filePath, project.meta.name, flash]);
 
+  const openVersionCopy = useCallback(
+    (id: Id) => {
+      const json = versionProject(doc, id);
+      if (!json || !confirmLeave()) return;
+      const loaded = docFromJSON(json);
+      switchDoc(loaded.doc, loaded.legacyPaths);
+      setFilePath(null);
+      setDirty(true);
+      flash("Opened the version as a new local project.");
+    },
+    [doc, confirmLeave, switchDoc, flash],
+  );
+
   // ------------------------------------------------------------- keyboard
+
+  // Keys mode: the computer keyboard plays the MIDI target.
+  const heldKeys = useRef(new Map<string, number>());
+  useEffect(() => {
+    if (!keysMode) return;
+    const typing = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement;
+      return (t.tagName === "INPUT" && (t as HTMLInputElement).type !== "range") || t.tagName === "TEXTAREA";
+    };
+    const down = (e: KeyboardEvent) => {
+      if (typing(e) || e.metaKey || e.ctrlKey || e.altKey) return;
+      const key = e.key.toLowerCase();
+      if (key === "z" || key === "x") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        setKeysOctave((o) => Math.min(8, Math.max(0, o + (key === "x" ? 1 : -1))));
+        return;
+      }
+      const offset = KEY_NOTES[key];
+      if (offset === undefined) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (e.repeat || heldKeys.current.has(key)) return;
+      const pitch = Math.min(127, (keysOctave + 1) * 12 + offset);
+      heldKeys.current.set(key, pitch);
+      void engine.midiNote(pitch, 100);
+    };
+    const up = (e: KeyboardEvent) => {
+      const key = e.key.toLowerCase();
+      const pitch = heldKeys.current.get(key);
+      if (pitch === undefined) return;
+      heldKeys.current.delete(key);
+      void engine.midiNote(pitch, 0);
+    };
+    // Capture phase, so these keys don't also trigger shortcuts (S splits).
+    window.addEventListener("keydown", down, true);
+    window.addEventListener("keyup", up, true);
+    return () => {
+      window.removeEventListener("keydown", down, true);
+      window.removeEventListener("keyup", up, true);
+      for (const pitch of heldKeys.current.values()) void engine.midiNote(pitch, 0);
+      heldKeys.current.clear();
+    };
+  }, [keysMode, keysOctave]);
 
   const zoomBy = useCallback(
     (factor: number) =>
@@ -720,6 +856,9 @@ export default function App() {
             canRecord={engine.native}
             onRecord={toggleRecord}
             listDevices={engine.listInputDevices}
+            midiInput={midiInput}
+            midiError={midiError}
+            listMidiInputs={engine.listMidiInputs}
           />
         }
         collab={
@@ -749,13 +888,79 @@ export default function App() {
         selection={selection}
         onSelect={setSelection}
         onSeek={seek}
-        onAddTrack={() => addTrack(doc)}
+        onAddTrack={(kind: TrackKind) => setFocusedTrack(addTrack(doc, { kind }))}
+        onOpenClip={openInEditor}
+        focusedTrack={focusedTrack}
+        onFocusTrack={setFocusedTrack}
         armFor={armFor}
         armedBy={armedBy}
         liveTakes={liveTakes}
         playheadSeconds={playheadSeconds}
         following={following && transport.playing}
       />
+      <section className={`bottom-panel${bottomTab ? " open" : ""}`}>
+        <div className="bottom-tabs" role="tablist">
+          {(
+            [
+              ["mixer", "Mixer"],
+              ["editor", "Piano roll"],
+              ["versions", "Versions"],
+            ] as const
+          ).map(([tab, label]) => (
+            <button
+              key={tab}
+              role="tab"
+              aria-selected={bottomTab === tab}
+              className={`tab${bottomTab === tab ? " on" : ""}`}
+              onClick={() => setBottomTab(bottomTab === tab ? null : tab)}
+            >
+              {label}
+            </button>
+          ))}
+          <span className="bottom-spacer" />
+          <span className="midi-target muted">
+            {midiTarget ? `MIDI → ${project.tracks[midiTarget]?.name}` : "MIDI → select an instrument track"}
+            {midiInput ? ` · ${midiInput.name}` : ""}
+          </span>
+          <button
+            className={`toggle keys${keysMode ? " on" : ""}`}
+            onClick={() => setKeysMode((k) => !k)}
+            title="Play notes with the computer keyboard: A–K are white keys, W E T Y U black keys, Z/X change octave"
+            aria-pressed={keysMode}
+          >
+            ⌨ Keys{keysMode ? ` · C${keysOctave}` : ""}
+          </button>
+        </div>
+        {bottomTab === "mixer" && (
+          <Mixer
+            doc={doc}
+            project={project}
+            meters={transport.meters}
+            focusedTrack={focusedTrack}
+            onFocusTrack={setFocusedTrack}
+          />
+        )}
+        {bottomTab === "editor" &&
+          (openClip ? (
+            <PianoRoll
+              doc={doc}
+              project={project}
+              tempo={tempo}
+              clip={openClip}
+              snapEnabled={snapEnabled}
+              onPreview={(pitch, velocity) => void engine.midiNote(pitch, velocity)}
+              playheadSeconds={playheadSeconds}
+            />
+          ) : (
+            <div className="piano-roll empty-hint">
+              Double-click a MIDI clip to edit its notes. Add an instrument track, then double-click its lane to make
+              a clip.
+            </div>
+          ))}
+        {bottomTab === "versions" && (
+          <VersionsPanel doc={doc} author={me.name} onOpenCopy={openVersionCopy} onMessage={flash} />
+        )}
+      </section>
       <footer className="statusbar">
         <span className={audioInfo?.device ? "ok" : "warn"}>{status}</span>
         <span className="hint">

@@ -4,8 +4,9 @@ A desktop digital audio workstation built for real-time collaboration: several
 people arranging, recording and mixing the same song at once, with every
 machine rendering the audio itself.
 
-**Status: milestone 3.** A timeline that imports, records, arranges and plays
-audio clips, and that several people can edit live through a small sync
+**Status: milestone 4.** A timeline that imports, records, arranges and plays
+audio and MIDI, a mixer with buses, sends and built-in effects, and named
+versions, all of which several people can edit live through a small sync
 server.
 Plugin hosting (VST3/CLAP) comes later; the code is structured for it. See
 [docs/architecture.md](docs/architecture.md).
@@ -47,12 +48,53 @@ Plugin hosting (VST3/CLAP) comes later; the code is structured for it. See
 - Collaborators see which tracks you armed, and a live red region while you
   record.
 
+### Mixer
+
+- The **Mixer** tab (bottom panel) has a strip per track and the master:
+  effects, sends, pan, fader with a level meter, mute/solo and output.
+- **+ Bus** adds a bus. Route a track's output to it (group drums), or add a
+  **send** to it (shared reverb). Sends are post-fader unless **Pre** is on.
+  The output and send menus only offer buses that wouldn't make a loop.
+- Built-in effects in any track's, bus's or the master's chain: **EQ**
+  (low shelf, mid peak, high shelf), **Compressor**, **Reverb**, **Delay**.
+  Click an effect to edit it; ⏻ bypasses it; ↑ ↓ reorder.
+- Effects keep ringing through edits: changing a knob or a fader mid-playback
+  never cuts a reverb tail.
+
+### MIDI
+
+- **+ Instrument** adds a track playing the built-in synth (saw, square,
+  triangle or sine; ADSR; resonant filter with envelope). Click
+  **Basic synth** on its mixer strip to shape the sound.
+- Double-click an instrument lane to add a one-bar MIDI clip, double-click a
+  clip to open the **Piano roll**: click to add a note (drag for length), drag
+  to move, drag the right edge to resize, double-click or `Del` to remove,
+  drag bars in the velocity lane. Click the keys to hear them.
+- MIDI clips move, trim, split and duplicate like audio clips.
+- Live playing: pick a **MIDI input** in the Input popover, or turn on
+  **⌨ Keys** to play with the computer keyboard (`A`–`K` white keys,
+  `W E T Y U` black keys, `Z`/`X` octave). Notes play the armed instrument
+  track, else the focused one.
+- Arm an instrument track (or just focus one) and record: what you play
+  becomes a MIDI clip, latency-compensated like audio takes. Audio and MIDI
+  tracks can record in the same take.
+
+### Versions
+
+- The **Versions** tab saves the project under a name ("before vocals").
+  Everyone in a shared project sees the list.
+- **Restore** puts tracks, clips, notes, tempo and mixer back the way the
+  version had them. The current state is saved as a version first, and the
+  restore is one undo step. **Open copy** opens a version as a separate local
+  project.
+- Versions are stored in the project itself, so they're also in `.cdaw` files.
+
 ### Collaboration
 
 - **Share** puts the open project on a sync server and gives a join code
   (`ws://host:1234#projectid`). Others paste it under **Share → join**.
-- Every edit (tracks, clips, mixer, tempo, names) shows up for everyone
-  live. Edits to different things never conflict; the same fader moved by
+- Every edit (tracks, clips, notes, mixer, effect knobs, versions, tempo,
+  names) shows up for everyone live. Edits to different things never conflict; the same fader moved by
   two people ends wherever the last move left it.
 - Presence: avatars in the toolbar, and each person's pointer, selected clip
   and playhead drawn in their color on everyone's timeline.

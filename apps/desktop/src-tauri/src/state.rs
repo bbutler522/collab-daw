@@ -1,5 +1,6 @@
 use daw_assets::AssetCache;
 use daw_engine::input_device::InputHandle;
+use daw_engine::midi_input::{MidiInputHandle, MidiInputInfo};
 use daw_engine::null_output::{start_null_output, NullOutput};
 use daw_engine::recorder::Recorder;
 use daw_engine::{Engine, TransportState};
@@ -45,8 +46,11 @@ pub struct TakeTarget {
 /// A take in progress.
 pub struct ActiveTake {
     pub started_before: u64,
-    pub raw_path: PathBuf,
+    /// Raw input being recorded, when any audio track is armed.
+    pub raw_path: Option<PathBuf>,
     pub targets: Vec<TakeTarget>,
+    /// Instrument tracks recording live MIDI.
+    pub midi_targets: Vec<String>,
     pub offset_ms: f64,
 }
 
@@ -66,6 +70,8 @@ pub struct TransportEvent {
     pub input_peak_r: f32,
     /// Output plus input latency the devices report.
     pub latency_ms: f64,
+    /// Peak level per track id (and `master`) since the last event.
+    pub meters: std::collections::HashMap<String, f32>,
 }
 
 pub struct AppState {
@@ -78,6 +84,7 @@ pub struct AppState {
     pub recorder: Recorder,
     pub input: Mutex<Option<Input>>,
     pub take: Mutex<Option<ActiveTake>>,
+    pub midi_input: Mutex<Option<MidiInputHandle>>,
     _output: Output,
 }
 
@@ -122,6 +129,7 @@ impl AppState {
             recorder: Recorder::spawn(),
             input: Mutex::new(None),
             take: Mutex::new(None),
+            midi_input: Mutex::new(None),
             _output: output,
         }
     }
@@ -138,8 +146,21 @@ impl AppState {
         lock(&self.take)
     }
 
+    pub fn midi_input(&self) -> MutexGuard<'_, Option<MidiInputHandle>> {
+        lock(&self.midi_input)
+    }
+
+    pub fn midi_input_status(&self) -> Option<MidiInputInfo> {
+        self.midi_input().as_ref().map(|h| MidiInputInfo {
+            id: h.name.clone(),
+            name: h.name.clone(),
+        })
+    }
+
     pub fn transport(&self) -> TransportEvent {
-        let engine = self.engine();
+        let mut engine = self.engine();
+        // Keeps the live MIDI queue drained during long takes.
+        engine.collect_midi();
         let (input_peak_l, input_peak_r) = engine.input().take_peaks();
         TransportEvent {
             transport: engine.transport(),
@@ -147,6 +168,7 @@ impl AppState {
             input_peak_r,
             latency_ms: f64::from(engine.measured_latency_frames()) * 1000.0
                 / f64::from(self.info.sample_rate),
+            meters: engine.meters().into_iter().collect(),
         }
     }
 }
