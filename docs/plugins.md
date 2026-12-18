@@ -131,7 +131,7 @@ both formats.
   notes, crashes and stalls against the test plugin; with a display (or
   `xvfb-run` on Linux), the editor window too.
 - VST3: build the SDK's examples without VSTGUI (`cmake -G Ninja
-  -DSMTG_ENABLE_VSTGUI_SUPPORT=OFF`, targets `adelay` and `mda-vst3`) and
+  -DSMTG_ENABLE_VSTGUI_SUPPORT=OFF -DSMTG_ENABLE_VST3_HOSTING_EXAMPLES=OFF`, targets `adelay` and `mda-vst3`) and
   set `CDAW_TEST_VST3_DIR` to the `VST3/Release` folder. CI does this.
 - `cargo test -p daw-engine --test plugins`: plugins in insert slots and
   instrument tracks, parameter round trips, crash and reload, frozen

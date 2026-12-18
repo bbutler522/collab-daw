@@ -43,7 +43,8 @@ jobs:
           git clone --depth 1 --branch "$VST3_SDK_TAG" https://github.com/steinbergmedia/vst3sdk.git third_party/vst3sdk
           git -C third_party/vst3sdk submodule update --init --depth 1 base cmake pluginterfaces public.sdk
           cmake -S third_party/vst3sdk -B vst3build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DSMTG_ENABLE_VSTGUI_SUPPORT=OFF -DSMTG_RUN_VST_VALIDATOR=OFF -DSMTG_CREATE_PLUGIN_LINK=OFF
+            -DSMTG_ENABLE_VSTGUI_SUPPORT=OFF -DSMTG_ENABLE_VST3_HOSTING_EXAMPLES=OFF \
+            -DSMTG_RUN_VST_VALIDATOR=OFF -DSMTG_CREATE_PLUGIN_LINK=OFF
           cmake --build vst3build --target adelay mda-vst3
       - run: cargo clippy -p daw-plugin-host --all-targets -- -D warnings
       - run: cargo test -p daw-plugin-host
