@@ -8,6 +8,8 @@ import {
   createUndoManager,
   docFromJSON,
   docToJSON,
+  initProjectDoc,
+  isInitialized,
   duplicateClip,
   moveClip,
   removeTrack,
@@ -23,7 +25,7 @@ const asset: Asset = {
   durationSamples: 96000,
   sampleRate: 48000,
   channels: 2,
-  storageKey: "/tmp/kick.wav",
+  storageKey: "assets/abc",
 };
 
 const clip = (over: Partial<Clip> = {}): Clip => ({
@@ -48,7 +50,7 @@ describe("project doc", () => {
   it("produces the JSON shape the engine expects", () => {
     const { doc, t1, c } = setup();
     const json = docToJSON(doc);
-    expect(json.meta).toEqual({ name: "Song", ticksPerQuarter: 960, schemaVersion: 1 });
+    expect(json.meta).toEqual({ name: "Song", ticksPerQuarter: 960, schemaVersion: 2 });
     expect(json.tempoMap).toEqual([{ tick: 0, bpm: 120, timeSig: [4, 4] }]);
     expect(json.assets.abc).toEqual(asset);
     expect(json.tracks[t1]).toMatchObject({ name: "Track 1", kind: "audio", order: 1 });
@@ -106,7 +108,7 @@ describe("project doc", () => {
   it("round-trips through JSON", () => {
     const { doc } = setup();
     const json = docToJSON(doc);
-    expect(docToJSON(docFromJSON(JSON.parse(JSON.stringify(json))))).toEqual(json);
+    expect(docToJSON(docFromJSON(JSON.parse(JSON.stringify(json))).doc)).toEqual(json);
   });
 
   it("merges concurrent edits from two replicas", () => {
@@ -126,5 +128,34 @@ describe("project doc", () => {
     expect(merged.tracks[t1].name).toBe("Drums");
     expect(merged.tracks[t1].clips[c].startTick).toBe(4800);
     expect(merged.tracks[t2]).toBeUndefined();
+  });
+
+  it("migrates schema 1 files, remembering where their audio was", () => {
+    const { doc } = setup();
+    const v1 = docToJSON(doc);
+    v1.meta.schemaVersion = 1;
+    v1.assets.abc = { ...asset, storageKey: "/Users/ana/Music/kick.wav" };
+    const { doc: loaded, legacyPaths } = docFromJSON(v1);
+    const json = docToJSON(loaded);
+    expect(json.meta.schemaVersion).toBe(2);
+    expect(json.assets.abc.storageKey).toBe("assets/abc");
+    expect(legacyPaths.get("abc")).toBe("/Users/ana/Music/kick.wav");
+    // The caller's snapshot is not modified.
+    expect(v1.assets.abc.storageKey).toBe("/Users/ana/Music/kick.wav");
+    expect(() => docFromJSON({ ...v1, meta: { ...v1.meta, schemaVersion: 99 } })).toThrow(/version/);
+  });
+
+  it("joining starts empty and only initializes if the server had nothing", () => {
+    const shared = createProjectDoc("Theirs");
+    setTempo(shared, 90);
+    const joined = new Y.Doc();
+    expect(isInitialized(joined)).toBe(false);
+    // Readable defaults while waiting for the server.
+    expect(docToJSON(joined).meta.ticksPerQuarter).toBe(960);
+    Y.applyUpdate(joined, Y.encodeStateAsUpdate(shared));
+    initProjectDoc(joined, "Mine");
+    const json = docToJSON(joined);
+    expect(json.meta.name).toBe("Theirs");
+    expect(json.tempoMap).toEqual([{ tick: 0, bpm: 90, timeSig: [4, 4] }]);
   });
 });

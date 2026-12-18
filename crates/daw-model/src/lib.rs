@@ -25,8 +25,9 @@ pub use tempo::{TempoMap, TempoPoint};
 pub type Id = String;
 
 /// Current schema version. Bump on breaking changes and add a forward
-/// migration where projects are loaded.
-pub const SCHEMA_VERSION: u32 = 1;
+/// migration where projects are loaded (`apps/desktop/src/project/doc.ts`,
+/// `migrateJSON`). 2: `Asset::storage_key` is `assets/<sha256>`.
+pub const SCHEMA_VERSION: u32 = 2;
 pub const TICKS_PER_QUARTER: u32 = 960;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -97,8 +98,8 @@ pub enum ClipSource {
 }
 
 /// An audio file, identified by the SHA-256 of its bytes. The same file
-/// imported by two collaborators dedupes to one asset, and the hash is the
-/// object storage key once uploads exist.
+/// imported by two collaborators dedupes to one asset, and the hash is its
+/// object storage key.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Asset {
@@ -107,8 +108,8 @@ pub struct Asset {
     pub duration_samples: u64,
     pub sample_rate: u32,
     pub channels: u16,
-    /// Where to find the bytes. Milestone 1 stores a local file path; later
-    /// this becomes an object storage key resolved through a local cache.
+    /// Object storage key, `assets/<sha256>`. Each machine resolves it
+    /// through its local asset cache (`daw-assets`), never a local path.
     pub storage_key: String,
 }
 
@@ -187,7 +188,7 @@ mod tests {
 
     /// The JSON a Y.Doc produces for a small project (see doc.ts `toJSON`).
     const DOC_JSON: &str = r##"{
-        "meta": { "name": "Song", "ticksPerQuarter": 960, "schemaVersion": 1 },
+        "meta": { "name": "Song", "ticksPerQuarter": 960, "schemaVersion": 2 },
         "tempoMap": [ { "tick": 0, "bpm": 120, "timeSig": [4, 4] } ],
         "tracks": {
             "t1": {
@@ -204,7 +205,7 @@ mod tests {
         "assets": {
             "abc": {
                 "name": "kick.wav", "sha256": "abc", "durationSamples": 96000,
-                "sampleRate": 48000, "channels": 2, "storageKey": "/tmp/kick.wav"
+                "sampleRate": 48000, "channels": 2, "storageKey": "assets/abc"
             }
         }
     }"##;

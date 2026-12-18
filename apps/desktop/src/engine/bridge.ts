@@ -27,10 +27,29 @@ export interface LoadedAudio {
   peaks: Peaks;
 }
 
+/** Where assets are uploaded to and downloaded from: the sync server. */
+export interface AssetServer {
+  /** The sync server URL (ws:// or wss://); assets use the same host over HTTP. */
+  url: string;
+  token: string | null;
+}
+
+/** Error text from the Rust side when an asset needs downloading first. */
+export const isNotCached = (e: unknown) => /not in the local cache/.test(String(e));
+/** Error text when nobody has uploaded the asset yet. */
+export const isNotOnServer = (e: unknown) => /not on the server/.test(String(e));
+
 export interface EngineBridge {
   readonly native: boolean;
   audioInfo(): Promise<AudioInfo>;
-  loadAudio(path: string): Promise<LoadedAudio>;
+  /** Copies a file into the asset cache and decodes it. */
+  importAudio(path: string): Promise<LoadedAudio>;
+  /** Decodes an asset already in this machine's cache; rejects if it isn't. */
+  loadCachedAudio(sha256: string, name: string): Promise<LoadedAudio>;
+  /** Downloads an asset from the sync server into the cache. */
+  fetchAsset(server: AssetServer, sha256: string, name: string): Promise<void>;
+  /** Uploads a cached asset; resolves true if bytes were sent, false if the server had it. */
+  uploadAsset(server: AssetServer, sha256: string): Promise<boolean>;
   updateProject(project: ProjectJSON): Promise<void>;
   play(): Promise<void>;
   pause(): Promise<void>;
@@ -43,7 +62,12 @@ export interface EngineBridge {
 const tauriBridge: EngineBridge = {
   native: true,
   audioInfo: () => invoke("audio_info"),
-  loadAudio: (path) => invoke("load_audio", { path }),
+  importAudio: (path) => invoke("import_audio", { path }),
+  loadCachedAudio: (sha256, name) => invoke("load_cached_audio", { sha256, name }),
+  fetchAsset: (server, sha256, name) =>
+    invoke("fetch_asset", { server: server.url, token: server.token, sha256, name }),
+  uploadAsset: (server, sha256) =>
+    invoke("upload_asset", { server: server.url, token: server.token, sha256 }),
   updateProject: (project) => invoke("update_project", { project }),
   play: () => invoke("play"),
   pause: () => invoke("pause"),
@@ -65,7 +89,10 @@ function browserBridge(): EngineBridge {
   return {
     native: false,
     audioInfo: async () => ({ device: null, sampleRate: 48000, error: "Browser preview: no audio" }),
-    loadAudio: unavailable,
+    importAudio: unavailable,
+    loadCachedAudio: unavailable,
+    fetchAsset: unavailable,
+    uploadAsset: unavailable,
     updateProject: async () => {},
     play: async () => {
       if (!playing) {

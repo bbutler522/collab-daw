@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type * as Y from "yjs";
+import type { AssetStatus } from "../collab/useAssetSync";
+import { type Peer, peerPlayheadTick } from "../collab/presence";
 import { moveClip, updateClip } from "../project/doc";
 import type { TempoMap } from "../project/tempo";
 import type { Clip, Id, Peaks, ProjectJSON, Track } from "../project/types";
@@ -29,7 +31,11 @@ interface Props {
   view: View;
   snapEnabled: boolean;
   peaks: Map<Id, Peaks>;
-  missingAssets: Set<Id>;
+  assetStatus: Map<Id, AssetStatus>;
+  /** Other people in a shared project. */
+  peers: Peer[];
+  /** This person's pointer over the timeline, for presence. */
+  onCursor(cursor: { tick: number; trackId: Id | null } | null): void;
   selection: Selection | null;
   onSelect(sel: Selection | null): void;
   onSeek(seconds: number): void;
@@ -60,6 +66,9 @@ export function Timeline(props: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const playheadRef = useRef<HTMLDivElement>(null);
   const [drag, setDragState] = useState<Drag | null>(null);
+  const peerPlayheads = useRef(new Map<number, HTMLDivElement>());
+  const peersRef = useRef(props.peers);
+  peersRef.current = props.peers;
   // Pointer handlers live on window during a drag (the clip element can
   // move to another lane and remount), so they read the drag from a ref.
   const dragRef = useRef<Drag | null>(null);
@@ -89,6 +98,11 @@ export function Timeline(props: Props) {
       const secs = props.playheadSeconds();
       const x = tickToPx(view, tempo.secondsToTick(secs));
       if (playheadRef.current) playheadRef.current.style.transform = `translateX(${x}px)`;
+      for (const peer of peersRef.current) {
+        const el = peerPlayheads.current.get(peer.clientId);
+        const t = peerPlayheadTick(peer, tempo);
+        if (el && t !== null) el.style.transform = `translateX(${tickToPx(view, t)}px)`;
+      }
       const scroller = scrollRef.current;
       if (scroller && props.following) {
         const laneLeft = scroller.scrollLeft;
@@ -222,19 +236,29 @@ export function Timeline(props: Props) {
     const w = Math.max(2, tickToPx(view, clip.lengthTicks));
     const spt = tempo.secondsPerTickAt(clip.startTick);
     const selected = props.selection?.clipId === clipId;
-    const missing = props.missingAssets.has(clip.source.assetId) || !asset;
+    const status = props.assetStatus.get(clip.source.assetId);
+    const missing = status === "missing" || !asset;
+    const waiting = status === "downloading" || status === "waiting";
+    const selectedBy = props.peers.find((p) => p.selection?.clipId === clipId);
     return (
       <div
         key={clipId}
-        className={`clip${selected ? " selected" : ""}${dragging ? " dragging" : ""}${missing ? " missing" : ""}`}
-        style={{ left: x, width: w, ["--track-color" as string]: track.color }}
+        className={`clip${selected ? " selected" : ""}${dragging ? " dragging" : ""}${missing ? " missing" : ""}${waiting ? " waiting" : ""}${selectedBy ? " peer-selected" : ""}`}
+        style={{
+          left: x,
+          width: w,
+          ["--track-color" as string]: track.color,
+          ...(selectedBy ? { ["--peer-color" as string]: selectedBy.user.color } : {}),
+        }}
         onPointerDown={(e) => beginDrag(e, trackId, clipId, stored)}
         title={asset?.name}
       >
-        <div className="clip-label">
+        <div className={`clip-label${waiting ? " waiting" : ""}`}>
           {missing ? "⚠ missing: " : ""}
+          {waiting ? (status === "downloading" ? "downloading… " : "waiting for audio… ") : ""}
           {asset?.name ?? "unknown audio"}
         </div>
+        {selectedBy && <div className="peer-select-tag">{selectedBy.user.name}</div>}
         <Waveform
           peaks={props.peaks.get(clip.source.assetId)}
           offsetSecs={clip.offsetTicks * spt}
@@ -290,7 +314,18 @@ export function Timeline(props: Props) {
           </div>
         </div>
 
-        <div className="rows">
+        <div
+          className="rows"
+          onPointerMove={(e) => {
+            const target = e.target as HTMLElement;
+            if (target.closest(".track-header")) return props.onCursor(null);
+            const rect = e.currentTarget.getBoundingClientRect();
+            const tick = Math.max(0, Math.round(pxToTick(view, e.clientX - rect.left - HEADER_WIDTH)));
+            const lane = target.closest("[data-lane-track]") as HTMLElement | null;
+            props.onCursor({ tick, trackId: lane?.dataset.laneTrack ?? null });
+          }}
+          onPointerLeave={() => props.onCursor(null)}
+        >
           {tracks.map(([trackId, track]) => (
             <div className="track-row" key={trackId} style={{ height: TRACK_HEIGHT }}>
               <TrackHeader doc={doc} trackId={trackId} track={track} />
@@ -330,8 +365,43 @@ export function Timeline(props: Props) {
           </div>
 
           <div className="playhead-layer" style={{ width: contentWidth }}>
+            {props.peers
+              .filter((p) => p.playhead)
+              .map((p) => (
+                <div
+                  key={p.clientId}
+                  className="peer-playhead"
+                  style={{ ["--peer-color" as string]: p.user.color }}
+                  ref={(el) => {
+                    if (el) peerPlayheads.current.set(p.clientId, el);
+                    else peerPlayheads.current.delete(p.clientId);
+                  }}
+                >
+                  <span>{p.user.name}</span>
+                </div>
+              ))}
             <div className="playhead" ref={playheadRef} />
           </div>
+
+          {props.peers.map((p) => {
+            if (!p.cursor?.trackId) return null;
+            const row = tracks.findIndex(([id]) => id === p.cursor!.trackId);
+            if (row < 0) return null;
+            const x = HEADER_WIDTH + tickToPx(view, p.cursor.tick);
+            const y = row * TRACK_HEIGHT + TRACK_HEIGHT / 2;
+            return (
+              <div
+                key={p.clientId}
+                className="peer-cursor"
+                style={{ transform: `translate(${x}px, ${y}px)`, ["--peer-color" as string]: p.user.color }}
+              >
+                <svg width="14" height="18" viewBox="0 0 14 18" aria-hidden="true">
+                  <path d="M1 1 L1 15 L5 11 L8 17 L10 16 L7 10 L13 10 Z" fill={p.user.color} stroke="#0b0f17" />
+                </svg>
+                <span>{p.user.name}</span>
+              </div>
+            );
+          })}
         </div>
       </div>
     </div>

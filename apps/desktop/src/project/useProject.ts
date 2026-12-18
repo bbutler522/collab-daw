@@ -59,6 +59,11 @@ export function useProjectDoc() {
     return () => manager.destroy();
   }, [doc]);
 
+  // Dev builds expose the document for scripted end-to-end checks.
+  useEffect(() => {
+    if (import.meta.env.DEV) (window as unknown as { __collabDawDoc?: Y.Doc }).__collabDawDoc = doc;
+  }, [doc]);
+
   const replaceDoc = useCallback((next: Y.Doc) => setDoc(next), []);
 
   return { doc, project, tempo, undo, ...undoState, replaceDoc };

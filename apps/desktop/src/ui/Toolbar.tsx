@@ -26,6 +26,8 @@ interface Props {
   onZoom(px: number): void;
   following: boolean;
   onFollow(on: boolean): void;
+  /** Sharing controls and who else is here. */
+  collab?: React.ReactNode;
 }
 
 /** Peak level as a 0..1 meter fill on a -60..0 dB scale. */
@@ -136,6 +138,7 @@ export function Toolbar(p: Props) {
           />
         </label>
         <div className="project-name" title={p.projectName}>{p.projectName}</div>
+        {p.collab}
       </div>
     </header>
   );

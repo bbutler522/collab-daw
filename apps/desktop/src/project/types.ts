@@ -2,7 +2,11 @@
 // Mirrors crates/daw-model/src/lib.rs; keep the two in sync.
 
 export const TICKS_PER_QUARTER = 960;
-export const SCHEMA_VERSION = 1;
+/**
+ * 2: `Asset.storageKey` is the object storage key `assets/<sha256>`, the
+ *    same on every machine (1 stored a local file path).
+ */
+export const SCHEMA_VERSION = 2;
 
 export type Id = string;
 
@@ -51,7 +55,7 @@ export interface Asset {
   durationSamples: number;
   sampleRate: number;
   channels: number;
-  /** Local file path in milestone 1; an object storage key later. */
+  /** Object storage key, `assets/<sha256>`. Each machine resolves it through its own cache. */
   storageKey: string;
 }
 

@@ -4,9 +4,9 @@ A desktop digital audio workstation built for real-time collaboration: several
 people arranging, recording and mixing the same song at once, with every
 machine rendering the audio itself.
 
-**Status: milestone 1**, a single-user timeline that imports, arranges and
-plays audio clips. Collaboration (milestone 2) and plugin hosting (VST3/CLAP)
-come later; the code is structured for both already. See
+**Status: milestone 2.** A timeline that imports, arranges and plays audio
+clips, and that several people can edit live through a small sync server.
+Plugin hosting (VST3/CLAP) comes later; the code is structured for it. See
 [docs/architecture.md](docs/architecture.md).
 
 ## What works
@@ -25,16 +25,35 @@ come later; the code is structured for both already. See
 - With no audio device the engine runs silently on a clock, so the app still
   works in CI and headless environments.
 
+### Collaboration
+
+- **Share** puts the open project on a sync server and gives a join code
+  (`ws://host:1234#projectid`). Others paste it under **Share → join**.
+- Every edit (tracks, clips, mixer, tempo, names) shows up for everyone
+  live. Edits to different things never conflict; the same fader moved by
+  two people ends wherever the last move left it.
+- Presence: avatars in the toolbar, and each person's pointer, selected clip
+  and playhead drawn in their color on everyone's timeline.
+- Audio follows the project. Imported files are copied into a local cache
+  under their SHA-256 and uploaded in the background; collaborators download
+  them on demand and the clip says "waiting for audio" until they arrive.
+  Every transfer is hash-checked.
+- Undo is per person: it reverts your own edits, not other people's.
+- Offline edits are kept locally and merge when the connection returns.
+
 ## Layout
 
 ```
 crates/daw-model     Project document types (mirror of the Yjs doc), tempo map
 crates/daw-engine    Real-time audio engine: decode, compile, render, cpal output
+crates/daw-assets    Local content-addressed asset cache, upload/download client
 apps/desktop         Tauri 2 app: React + TypeScript UI, Yjs document
   src/project        Yjs document, edit operations, undo, tempo map (TS)
+  src/collab         Sync session, presence, asset sync
   src/engine         Bridge to the Rust side (Tauri commands and events)
   src/ui             Timeline, track headers, toolbar
   src-tauri          Tauri shell and commands wiring the UI to the engine
+server               Sync server: Hocuspocus (Yjs) relay + asset storage (Node)
 ```
 
 ## Develop
@@ -51,12 +70,25 @@ npm run tauri dev        # run the app with hot reload
 npm run tauri build      # build an installer for this OS
 ```
 
+Run a sync server to collaborate (see [server/README.md](server/README.md)):
+
+```sh
+cd server
+npm install
+npm run dev              # ws://localhost:1234, no token, data in ./data
+```
+
+Two copies of the app on one machine need separate data folders, or the
+second will find the first one's audio cache. On Linux:
+`XDG_DATA_HOME=/tmp/second npm run tauri dev`.
+
 Tests and checks:
 
 ```sh
 cargo test --workspace                 # model + engine (no audio device needed)
 cargo clippy --workspace --all-targets -- -D warnings
 cd apps/desktop && npm test && npm run typecheck
+cd server && npm test && npm run typecheck
 ```
 
 Play a file straight through the engine, without the UI:
