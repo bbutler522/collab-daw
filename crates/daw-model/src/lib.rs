@@ -1,0 +1,260 @@
+//! The project document, as the engine sees it.
+//!
+//! The source of truth is a Yjs document owned by the UI (see
+//! `apps/desktop/src/project/doc.ts` and the architecture doc's "Project data
+//! model"). These types mirror the JSON shape of that document's `toJSON()`,
+//! so the engine can deserialize a snapshot directly. In milestone 2 the
+//! engine will hold its own `yrs` replica instead of receiving snapshots; the
+//! types here stay the same.
+//!
+//! The document only *describes* the song and *references* audio by content
+//! hash. It never holds samples.
+//!
+//! Shape rules (they keep CRDT merges sane):
+//! * Collections are maps keyed by stable ids, not arrays of objects.
+//! * Track order is a fractional `order` key, so concurrent reorders merge.
+//! * Musical positions are in ticks (960 per quarter note), so edits survive
+//!   tempo changes; the engine converts to samples with the tempo map.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub mod tempo;
+pub use tempo::{TempoMap, TempoPoint};
+
+pub type Id = String;
+
+/// Current schema version. Bump on breaking changes and add a forward
+/// migration where projects are loaded.
+pub const SCHEMA_VERSION: u32 = 1;
+pub const TICKS_PER_QUARTER: u32 = 960;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Project {
+    pub meta: Meta,
+    pub tempo_map: Vec<TempoPoint>,
+    #[serde(default)]
+    pub tracks: BTreeMap<Id, Track>,
+    #[serde(default)]
+    pub assets: BTreeMap<Id, Asset>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Meta {
+    pub name: String,
+    pub ticks_per_quarter: u32,
+    pub schema_version: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TrackKind {
+    Audio,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Track {
+    pub name: String,
+    pub kind: TrackKind,
+    pub color: String,
+    /// Fractional sort key (lower first, ties broken by id).
+    pub order: f64,
+    pub volume_db: f32,
+    /// -1.0 (left) ..= 1.0 (right)
+    pub pan: f32,
+    pub mute: bool,
+    pub solo: bool,
+    #[serde(default)]
+    pub clips: BTreeMap<Id, Clip>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Clip {
+    pub start_tick: i64,
+    pub length_ticks: i64,
+    /// How far into the source the clip begins (left trim), measured in ticks
+    /// at the tempo where the clip starts.
+    pub offset_ticks: i64,
+    pub gain_db: f32,
+    pub source: ClipSource,
+}
+
+impl Clip {
+    pub fn end_tick(&self) -> i64 {
+        self.start_tick + self.length_ticks
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ClipSource {
+    #[serde(rename_all = "camelCase")]
+    Audio { asset_id: Id },
+}
+
+/// An audio file, identified by the SHA-256 of its bytes. The same file
+/// imported by two collaborators dedupes to one asset, and the hash is the
+/// object storage key once uploads exist.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Asset {
+    pub name: String,
+    pub sha256: String,
+    pub duration_samples: u64,
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// Where to find the bytes. Milestone 1 stores a local file path; later
+    /// this becomes an object storage key resolved through a local cache.
+    pub storage_key: String,
+}
+
+impl Asset {
+    pub fn duration_secs(&self) -> f64 {
+        self.duration_samples as f64 / self.sample_rate as f64
+    }
+}
+
+impl Project {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            meta: Meta {
+                name: name.into(),
+                ticks_per_quarter: TICKS_PER_QUARTER,
+                schema_version: SCHEMA_VERSION,
+            },
+            tempo_map: vec![TempoPoint {
+                tick: 0,
+                bpm: 120.0,
+                time_sig: [4, 4],
+            }],
+            tracks: BTreeMap::new(),
+            assets: BTreeMap::new(),
+        }
+    }
+
+    pub fn tempo(&self) -> TempoMap {
+        TempoMap::new(self.meta.ticks_per_quarter, &self.tempo_map)
+    }
+
+    /// Tracks in display order. Ties break by id so every peer agrees.
+    pub fn ordered_tracks(&self) -> Vec<(&Id, &Track)> {
+        let mut tracks: Vec<_> = self.tracks.iter().collect();
+        tracks.sort_by(|a, b| a.1.order.total_cmp(&b.1.order).then_with(|| a.0.cmp(b.0)));
+        tracks
+    }
+
+    /// The end of the last clip, in ticks.
+    pub fn end_tick(&self) -> i64 {
+        self.tracks
+            .values()
+            .flat_map(|t| t.clips.values())
+            .map(Clip::end_tick)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Clips whose asset is not in the document. A merged CRDT document can
+    /// legitimately contain these for a moment, so the engine skips them
+    /// rather than failing; this is for diagnostics and tests.
+    pub fn dangling_clips(&self) -> Vec<&Id> {
+        self.tracks
+            .values()
+            .flat_map(|t| t.clips.iter())
+            .filter(|(_, c)| match &c.source {
+                ClipSource::Audio { asset_id } => !self.assets.contains_key(asset_id),
+            })
+            .map(|(id, _)| id)
+            .collect()
+    }
+}
+
+/// Converts decibels to a linear gain factor. -96 dB and below is silence.
+pub fn db_to_gain(db: f32) -> f32 {
+    if db <= -96.0 {
+        0.0
+    } else {
+        10f32.powf(db / 20.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The JSON a Y.Doc produces for a small project (see doc.ts `toJSON`).
+    const DOC_JSON: &str = r##"{
+        "meta": { "name": "Song", "ticksPerQuarter": 960, "schemaVersion": 1 },
+        "tempoMap": [ { "tick": 0, "bpm": 120, "timeSig": [4, 4] } ],
+        "tracks": {
+            "t1": {
+                "name": "Drums", "kind": "audio", "color": "#f59e0b", "order": 1,
+                "volumeDb": -3, "pan": 0, "mute": false, "solo": false,
+                "clips": {
+                    "c1": {
+                        "startTick": 3840, "lengthTicks": 1920, "offsetTicks": 0, "gainDb": 0,
+                        "source": { "kind": "audio", "assetId": "abc" }
+                    }
+                }
+            }
+        },
+        "assets": {
+            "abc": {
+                "name": "kick.wav", "sha256": "abc", "durationSamples": 96000,
+                "sampleRate": 48000, "channels": 2, "storageKey": "/tmp/kick.wav"
+            }
+        }
+    }"##;
+
+    #[test]
+    fn parses_yjs_snapshot() {
+        let p: Project = serde_json::from_str(DOC_JSON).unwrap();
+        let clip = &p.tracks["t1"].clips["c1"];
+        assert_eq!(clip.end_tick(), 5760);
+        assert_eq!(
+            clip.source,
+            ClipSource::Audio {
+                asset_id: "abc".into()
+            }
+        );
+        assert_eq!(p.assets["abc"].duration_secs(), 2.0);
+        assert!(p.dangling_clips().is_empty());
+        assert_eq!(p.end_tick(), 5760);
+
+        let round: Project = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(round, p);
+    }
+
+    #[test]
+    fn reports_dangling_clips() {
+        let mut p: Project = serde_json::from_str(DOC_JSON).unwrap();
+        p.assets.clear();
+        assert_eq!(p.dangling_clips(), vec!["c1"]);
+    }
+
+    #[test]
+    fn ordered_tracks_breaks_ties_by_id() {
+        let mut p: Project = serde_json::from_str(DOC_JSON).unwrap();
+        let t = p.tracks["t1"].clone();
+        p.tracks.insert("t0".into(), t.clone());
+        let mut later = t;
+        later.order = 0.5;
+        p.tracks.insert("t9".into(), later);
+        let ids: Vec<_> = p
+            .ordered_tracks()
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect();
+        assert_eq!(ids, ["t9", "t0", "t1"]);
+    }
+
+    #[test]
+    fn db_conversion() {
+        assert_eq!(db_to_gain(0.0), 1.0);
+        assert!((db_to_gain(-6.0) - 0.501).abs() < 0.001);
+        assert_eq!(db_to_gain(-120.0), 0.0);
+    }
+}

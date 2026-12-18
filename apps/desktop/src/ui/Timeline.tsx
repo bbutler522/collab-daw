@@ -1,0 +1,339 @@
+import { useEffect, useRef, useState } from "react";
+import type * as Y from "yjs";
+import { moveClip, updateClip } from "../project/doc";
+import type { TempoMap } from "../project/tempo";
+import type { Clip, Id, Peaks, ProjectJSON, Track } from "../project/types";
+import { assetSeconds } from "../project/types";
+import {
+  HEADER_WIDTH,
+  RULER_HEIGHT,
+  TRACK_HEIGHT,
+  type View,
+  gridTicks,
+  pxToTick,
+  snap,
+  tickToPx,
+} from "./geometry";
+import { TrackHeader } from "./TrackHeader";
+import { Waveform } from "./Waveform";
+
+export interface Selection {
+  trackId: Id;
+  clipId: Id;
+}
+
+interface Props {
+  doc: Y.Doc;
+  project: ProjectJSON;
+  tempo: TempoMap;
+  view: View;
+  snapEnabled: boolean;
+  peaks: Map<Id, Peaks>;
+  missingAssets: Set<Id>;
+  selection: Selection | null;
+  onSelect(sel: Selection | null): void;
+  onSeek(seconds: number): void;
+  onAddTrack(): void;
+  /** Returns playhead seconds, interpolated; read every animation frame. */
+  playheadSeconds(): number;
+  following: boolean;
+}
+
+type DragMode = "move" | "trim-start" | "trim-end";
+
+interface Drag {
+  mode: DragMode;
+  trackId: Id;
+  clipId: Id;
+  pointerX: number;
+  orig: Clip;
+  /** Live preview values while dragging; committed on release. */
+  preview: Clip;
+  targetTrack: Id;
+}
+
+const EDGE_PX = 7;
+const MIN_CLIP_TICKS = 30;
+
+export function Timeline(props: Props) {
+  const { project, tempo, view, doc } = props;
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const playheadRef = useRef<HTMLDivElement>(null);
+  const [drag, setDragState] = useState<Drag | null>(null);
+  // Pointer handlers live on window during a drag (the clip element can
+  // move to another lane and remount), so they read the drag from a ref.
+  const dragRef = useRef<Drag | null>(null);
+  const setDrag = (d: Drag | null) => {
+    dragRef.current = d;
+    setDragState(d);
+  };
+
+  const tracks = Object.entries(project.tracks).sort(
+    ([a, ta], [b, tb]) => ta.order - tb.order || a.localeCompare(b),
+  );
+  const tpq = project.meta.ticksPerQuarter;
+  const grid = gridTicks(view, tempo);
+
+  // Content is at least a few bars past the last clip, and fills the window.
+  const endTick = Math.max(
+    ...tracks.flatMap(([, t]) => Object.values(t.clips).map((c) => c.startTick + c.lengthTicks)),
+    0,
+  );
+  const contentTicks = endTick + tempo.ticksPerBar() * 16;
+  const contentWidth = tickToPx(view, contentTicks);
+
+  // Playhead: positioned directly in an animation loop, not through React.
+  useEffect(() => {
+    let raf = 0;
+    const tick = () => {
+      const secs = props.playheadSeconds();
+      const x = tickToPx(view, tempo.secondsToTick(secs));
+      if (playheadRef.current) playheadRef.current.style.transform = `translateX(${x}px)`;
+      const scroller = scrollRef.current;
+      if (scroller && props.following) {
+        const laneLeft = scroller.scrollLeft;
+        const laneWidth = scroller.clientWidth - HEADER_WIDTH;
+        if (x > laneLeft + laneWidth * 0.9 || x < laneLeft) {
+          scroller.scrollLeft = Math.max(0, x - laneWidth * 0.1);
+        }
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [props.playheadSeconds, props.following, view, tempo]);
+
+  // ------------------------------------------------------------ dragging
+
+  function sourceTicks(clip: Clip): number {
+    const asset = project.assets[clip.source.assetId];
+    if (!asset) return Infinity;
+    return assetSeconds(asset) / tempo.secondsPerTickAt(clip.startTick);
+  }
+
+  function beginDrag(e: React.PointerEvent, trackId: Id, clipId: Id, clip: Clip) {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    props.onSelect({ trackId, clipId });
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const fromLeft = e.clientX - rect.left;
+    const fromRight = rect.right - e.clientX;
+    const mode: DragMode =
+      fromLeft < EDGE_PX ? "trim-start" : fromRight < EDGE_PX ? "trim-end" : "move";
+    e.preventDefault();
+    const move = (ev: PointerEvent) => onDragMove(ev);
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
+      endDrag();
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
+    setDrag({
+      mode,
+      trackId,
+      clipId,
+      pointerX: e.clientX,
+      orig: clip,
+      preview: clip,
+      targetTrack: trackId,
+    });
+  }
+
+  function onDragMove(e: PointerEvent) {
+    const drag = dragRef.current;
+    if (!drag) return;
+    const dTicks = pxToTick(view, e.clientX - drag.pointerX);
+    const useSnap = props.snapEnabled && !e.altKey;
+    const o = drag.orig;
+    let preview = o;
+    let targetTrack = drag.targetTrack;
+
+    if (drag.mode === "move") {
+      const start = Math.max(0, snap(o.startTick + dTicks, grid, useSnap));
+      preview = { ...o, startTick: start };
+      // Vertical: whichever lane is under the pointer.
+      const lane = document
+        .elementsFromPoint(e.clientX, e.clientY)
+        .find((el) => el instanceof HTMLElement && el.dataset.laneTrack) as
+        | HTMLElement
+        | undefined;
+      if (lane?.dataset.laneTrack) targetTrack = lane.dataset.laneTrack;
+    } else if (drag.mode === "trim-start") {
+      let start = snap(o.startTick + dTicks, grid, useSnap);
+      // Can't reveal audio before the file starts, or invert the clip.
+      start = Math.max(start, o.startTick - o.offsetTicks, 0);
+      start = Math.min(start, o.startTick + o.lengthTicks - MIN_CLIP_TICKS);
+      const d = start - o.startTick;
+      preview = {
+        ...o,
+        startTick: start,
+        offsetTicks: o.offsetTicks + d,
+        lengthTicks: o.lengthTicks - d,
+      };
+    } else {
+      let end = snap(o.startTick + o.lengthTicks + dTicks, grid, useSnap);
+      end = Math.max(end, o.startTick + MIN_CLIP_TICKS);
+      end = Math.min(end, o.startTick + sourceTicks(o) - o.offsetTicks);
+      preview = { ...o, lengthTicks: Math.round(end - o.startTick) };
+    }
+    setDrag({ ...drag, preview, targetTrack });
+  }
+
+  function endDrag() {
+    const drag = dragRef.current;
+    if (!drag) return;
+    const { trackId, clipId, preview, orig, targetTrack } = drag;
+    setDrag(null);
+    if (drag.mode === "move") {
+      if (preview.startTick !== orig.startTick || targetTrack !== trackId) {
+        moveClip(doc, trackId, clipId, targetTrack, preview.startTick);
+        props.onSelect({ trackId: targetTrack, clipId });
+      }
+    } else if (
+      preview.startTick !== orig.startTick ||
+      preview.lengthTicks !== orig.lengthTicks
+    ) {
+      updateClip(doc, trackId, clipId, {
+        startTick: preview.startTick,
+        offsetTicks: preview.offsetTicks,
+        lengthTicks: preview.lengthTicks,
+      });
+    }
+  }
+
+  // ------------------------------------------------------------- seeking
+
+  function seekFromEvent(e: React.PointerEvent, el: HTMLElement) {
+    const x = e.clientX - el.getBoundingClientRect().left;
+    const tick = snap(pxToTick(view, x), grid, props.snapEnabled && !e.altKey);
+    props.onSeek(tempo.tickToSeconds(Math.max(0, tick)));
+  }
+
+  // -------------------------------------------------------------- render
+
+  function renderClip(trackId: Id, track: Track, clipId: Id, stored: Clip) {
+    const dragging = drag?.clipId === clipId;
+    const clip = dragging ? drag.preview : stored;
+    const asset = project.assets[clip.source.assetId];
+    const x = tickToPx(view, clip.startTick);
+    const w = Math.max(2, tickToPx(view, clip.lengthTicks));
+    const spt = tempo.secondsPerTickAt(clip.startTick);
+    const selected = props.selection?.clipId === clipId;
+    const missing = props.missingAssets.has(clip.source.assetId) || !asset;
+    return (
+      <div
+        key={clipId}
+        className={`clip${selected ? " selected" : ""}${dragging ? " dragging" : ""}${missing ? " missing" : ""}`}
+        style={{ left: x, width: w, ["--track-color" as string]: track.color }}
+        onPointerDown={(e) => beginDrag(e, trackId, clipId, stored)}
+        title={asset?.name}
+      >
+        <div className="clip-label">
+          {missing ? "⚠ missing: " : ""}
+          {asset?.name ?? "unknown audio"}
+        </div>
+        <Waveform
+          peaks={props.peaks.get(clip.source.assetId)}
+          offsetSecs={clip.offsetTicks * spt}
+          durationSecs={clip.lengthTicks * spt}
+          width={w}
+          height={TRACK_HEIGHT - 22}
+          color={track.color}
+        />
+        <div className="trim-handle left" />
+        <div className="trim-handle right" />
+      </div>
+    );
+  }
+
+  // Ruler marks: bars always, beats when there is room.
+  const perBar = tempo.ticksPerBar();
+  const barPx = tickToPx(view, perBar);
+  const barStep = barPx >= 48 ? 1 : barPx >= 12 ? 4 : 16;
+  const showBeats = tickToPx(view, tpq) >= 16;
+  const marks: React.ReactNode[] = [];
+  for (let bar = 0; bar * perBar <= contentTicks; bar++) {
+    const x = tickToPx(view, bar * perBar);
+    if (bar % barStep === 0) {
+      marks.push(
+        <div key={`b${bar}`} className="ruler-bar" style={{ left: x }}>
+          {bar + 1}
+        </div>,
+      );
+    }
+    if (showBeats) {
+      for (let b = tpq; b < perBar; b += tpq) {
+        marks.push(
+          <div key={`b${bar}-${b}`} className="ruler-beat" style={{ left: x + tickToPx(view, b) }} />,
+        );
+      }
+    }
+  }
+
+  const gridPx = tickToPx(view, showBeats ? tpq : perBar * barStep);
+  const barGridPx = tickToPx(view, perBar * barStep);
+
+  return (
+    <div className="timeline" ref={scrollRef}>
+      <div className="timeline-inner" style={{ width: contentWidth + HEADER_WIDTH }}>
+        <div className="ruler-row" style={{ height: RULER_HEIGHT }}>
+          <div className="corner">Tracks</div>
+          <div
+            className="ruler"
+            style={{ width: contentWidth }}
+            onPointerDown={(e) => seekFromEvent(e, e.currentTarget)}
+          >
+            {marks}
+          </div>
+        </div>
+
+        <div className="rows">
+          {tracks.map(([trackId, track]) => (
+            <div className="track-row" key={trackId} style={{ height: TRACK_HEIGHT }}>
+              <TrackHeader doc={doc} trackId={trackId} track={track} />
+              <div
+                className={`lane${drag && drag.targetTrack === trackId && drag.mode === "move" ? " drop-target" : ""}`}
+                data-lane-track={trackId}
+                style={{
+                  width: contentWidth,
+                  backgroundSize: `${gridPx}px 100%, ${barGridPx}px 100%`,
+                }}
+                onPointerDown={(e) => {
+                  props.onSelect(null);
+                  seekFromEvent(e, e.currentTarget);
+                }}
+              >
+                {Object.entries(track.clips)
+                  .filter(([id]) => !(drag?.clipId === id && drag.targetTrack !== trackId))
+                  .map(([clipId, clip]) => renderClip(trackId, track, clipId, clip))}
+                {drag && drag.targetTrack === trackId && drag.trackId !== trackId
+                  ? renderClip(trackId, track, drag.clipId, drag.orig)
+                  : null}
+              </div>
+            </div>
+          ))}
+
+          <div className="track-row add-row">
+            <div className="track-header add-track">
+              <button onClick={props.onAddTrack}>+ Add track</button>
+            </div>
+            <div className="lane empty" style={{ width: contentWidth }}>
+              {tracks.length === 0 && (
+                <div className="empty-hint">
+                  Import audio or drop files anywhere to start arranging.
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="playhead-layer" style={{ width: contentWidth }}>
+            <div className="playhead" ref={playheadRef} />
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
