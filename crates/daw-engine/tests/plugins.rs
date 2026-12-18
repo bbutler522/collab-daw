@@ -152,7 +152,7 @@ fn render(r: &mut Renderer, frames: usize) -> Vec<f32> {
     for chunk in out.chunks_mut(1024 * 2) {
         r.process(chunk, 2);
     }
-    out.chunks_exact(2).map(|f| f[0]).collect()
+    out.as_chunks::<2>().0.iter().map(|f| f[0]).collect()
 }
 
 fn wait_ready(engine: &mut Engine, r: &mut Renderer, slot: &str) -> Vec<PluginEvent> {

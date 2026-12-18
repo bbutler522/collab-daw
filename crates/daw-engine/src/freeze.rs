@@ -158,7 +158,7 @@ pub fn render_track(
     while (left.len() as u64) < total {
         let n = ((total - left.len() as u64) as usize).min(block);
         renderer.process(&mut buf[..n * 2], 2);
-        for f in buf[..n * 2].chunks_exact(2) {
+        for f in buf[..n * 2].as_chunks::<2>().0 {
             left.push(f[0]);
             right.push(f[1]);
         }

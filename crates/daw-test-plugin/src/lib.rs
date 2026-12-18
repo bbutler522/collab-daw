@@ -623,11 +623,13 @@ unsafe extern "C" fn state_load(plugin: *const clap_plugin, stream: *const clap_
         Ordering::Relaxed,
     );
     for (i, chunk) in bytes[12..]
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .enumerate()
         .take(p.params().len())
     {
-        p.set(i, f64::from_le_bytes(chunk.try_into().unwrap()));
+        p.set(i, f64::from_le_bytes(*chunk));
     }
     true
 }
