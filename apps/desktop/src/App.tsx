@@ -3,15 +3,22 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import * as Y from "yjs";
-import { PRESENCE_COLORS, randomPresenceColor, usePeers } from "./collab/presence";
+import { PRESENCE_COLORS, peerPlayheadTick, randomPresenceColor, usePeers } from "./collab/presence";
 import { CollabSession, newProjectId, parseJoinCode } from "./collab/session";
 import { useAssetSync } from "./collab/useAssetSync";
-import { type AudioInfo, type LoadedAudio, engine } from "./engine/bridge";
+import {
+  type AudioInfo,
+  type InputStatus,
+  type LoadedAudio,
+  type TakeTarget,
+  engine,
+} from "./engine/bridge";
 import { useSmoothPlayhead, useTransport } from "./engine/useTransport";
 import {
   LOCAL_ORIGIN,
   addAsset,
   addClip,
+  addTakes,
   addTrack,
   createProjectDoc,
   docFromJSON,
@@ -19,6 +26,7 @@ import {
   duplicateClip,
   initProjectDoc,
   removeClip,
+  setAssetPeaksKey,
   setProjectName,
   setTempo,
   splitClip,
@@ -27,7 +35,9 @@ import { useProjectDoc } from "./project/useProject";
 import type { Id, Peaks, ProjectJSON } from "./project/types";
 import { assetSeconds } from "./project/types";
 import { type CollabSettings, CollabPanel } from "./ui/CollabPanel";
-import { type Selection, Timeline } from "./ui/Timeline";
+import { DEFAULT_RECORD_SETTINGS, type RecordSettings, RecordPanel } from "./ui/RecordPanel";
+import { type LiveTake, type Selection, Timeline } from "./ui/Timeline";
+import type { ArmControl } from "./ui/TrackHeader";
 import { Toolbar } from "./ui/Toolbar";
 import {
   MAX_PX_PER_QUARTER,
@@ -59,6 +69,16 @@ function loadSettings(): CollabSettings {
     return { ...defaults, ...JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? "{}") };
   } catch {
     return defaults;
+  }
+}
+
+const RECORD_SETTINGS_KEY = "collab-daw:record-settings";
+
+function loadRecordSettings(): RecordSettings {
+  try {
+    return { ...DEFAULT_RECORD_SETTINGS, ...JSON.parse(localStorage.getItem(RECORD_SETTINGS_KEY) ?? "{}") };
+  } catch {
+    return DEFAULT_RECORD_SETTINGS;
   }
 }
 
@@ -146,11 +166,17 @@ export default function App() {
     () => (session ? session.assetServer : null),
     [session],
   );
+  const rememberPeaks = useCallback((sha256: Id, p: Peaks) => {
+    setPeaks((prev) => (prev.has(sha256) ? prev : new Map(prev).set(sha256, p)));
+  }, []);
+  const fillPeaksKey = useCallback((sha256: Id, key: string) => setAssetPeaksKey(doc, sha256, key), [doc]);
   const assetSync = useAssetSync({
     assets: project.assets,
     server: assetServer,
     legacyPaths,
     onLoaded: rememberAudio,
+    onPeaks: rememberPeaks,
+    onPeaksKey: fillPeaksKey,
     onError: flash,
   });
   const missingCount = [...assetSync.status.values()].filter((s) => s === "missing").length;
@@ -193,11 +219,185 @@ export default function App() {
     session.setPresence({ playhead: { tick, playing: transport.playing } });
   }, [session, transport, tempo]);
 
+  // ------------------------------------------------------------ recording
+
+  const [recordSettings, setRecordSettings] = useState(loadRecordSettings);
+  useEffect(
+    () => localStorage.setItem(RECORD_SETTINGS_KEY, JSON.stringify(recordSettings)),
+    [recordSettings],
+  );
+  const [input, setInput] = useState<InputStatus | null>(null);
+  const [inputError, setInputError] = useState<string | null>(null);
+  /** Tracks this person has armed, with the input channels each records. */
+  const [armed, setArmed] = useState<Map<Id, number[]>>(new Map());
+  const [takeTracks, setTakeTracks] = useState<Id[] | null>(null);
+  const recordingNow = transport.recording || transport.countingIn || takeTracks !== null;
+
+  // Open the chosen input (and reopen it after a restart).
+  useEffect(() => {
+    if (!engine.native) return;
+    let cancelled = false;
+    engine.setInputDevice(recordSettings.inputId).then(
+      (status) => {
+        if (cancelled) return;
+        setInput(status);
+        setInputError(null);
+      },
+      (e) => {
+        if (cancelled) return;
+        setInput(null);
+        setInputError(String(e));
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [recordSettings.inputId]);
+
+  useEffect(() => {
+    void engine.setMetronome(recordSettings.metronome, recordSettings.metronomeVolume);
+  }, [recordSettings.metronome, recordSettings.metronomeVolume]);
+
+  // Arms for deleted tracks go away.
+  useEffect(() => {
+    if ([...armed.keys()].some((id) => !project.tracks[id])) {
+      setArmed((prev) => new Map([...prev].filter(([id]) => project.tracks[id])));
+    }
+  }, [project.tracks, armed]);
+
+  const toggleArm = useCallback((trackId: Id) => {
+    setArmed((prev) => {
+      const next = new Map(prev);
+      if (next.has(trackId)) next.delete(trackId);
+      else next.set(trackId, [0]);
+      return next;
+    });
+  }, []);
+
+  const armFor = useCallback(
+    (trackId: Id): ArmControl | undefined =>
+      engine.native
+        ? {
+            channels: armed.get(trackId) ?? null,
+            inputChannels: input?.channels ?? 0,
+            locked: recordingNow,
+            onToggle: () => toggleArm(trackId),
+            onChannels: (channels) => setArmed((prev) => new Map(prev).set(trackId, channels)),
+          }
+        : undefined,
+    [armed, input, recordingNow, toggleArm],
+  );
+
+  const startRecording = useCallback(async () => {
+    if (!input) {
+      flash(inputError ?? "Choose an audio input first (Input, next to the record button).");
+      return;
+    }
+    let targets = [...armed].filter(([id]) => project.tracks[id]);
+    if (targets.length === 0) {
+      // Nothing armed: record onto a new track.
+      const count = Object.keys(project.tracks).length;
+      const trackId = addTrack(doc, { name: `Audio ${count + 1}` });
+      targets = [[trackId, [0]]];
+      setArmed(new Map(targets));
+    }
+    const takeTargets: TakeTarget[] = targets.map(([trackId, channels]) => {
+      const track = project.tracks[trackId];
+      const n = (track ? Object.keys(track.clips).length : 0) + 1;
+      const name = `${track?.name ?? "Audio"} take ${n}.flac`;
+      return { trackId, channels: channels.filter((c) => c < input.channels), name };
+    });
+    for (const t of takeTargets) if (t.channels.length === 0) t.channels = [0];
+    try {
+      await engine.startRecording(takeTargets, recordSettings.countInBars, recordSettings.offsetMs);
+      setTakeTracks(takeTargets.map((t) => t.trackId));
+    } catch (e) {
+      flash(`Couldn't record: ${e}`);
+    }
+  }, [input, inputError, armed, project.tracks, doc, recordSettings, flash]);
+
+  const stopRecording = useCallback(
+    async (pause: boolean) => {
+      setBusy("Saving take…");
+      try {
+        const takes = await engine.stopRecording(pause);
+        for (const t of takes) {
+          rememberAudio({ asset: t.asset, peaks: t.peaks });
+          assetSync.markReady(t.asset.sha256);
+        }
+        if (takes.length > 0) {
+          const ids = addTakes(doc, takes);
+          const last = ids[ids.length - 1];
+          if (last) setSelection(last);
+        }
+      } catch (e) {
+        flash(`Couldn't save the take: ${e}`);
+      } finally {
+        setTakeTracks(null);
+        setBusy(null);
+      }
+    },
+    [doc, rememberAudio, assetSync, flash],
+  );
+
+  /** The record button: start, or stop the take and keep playing. */
+  const toggleRecord = useCallback(() => {
+    if (recordingNow) void stopRecording(!transport.recording);
+    else void startRecording();
+  }, [recordingNow, transport.recording, startRecording, stopRecording]);
+
+  // What others see: which tracks I've armed and whether I'm recording.
+  const recordStartTick = transport.recording
+    ? Math.round(tempo.secondsToTick(transport.recordStartSeconds))
+    : null;
+  const armedKey = [...armed.keys()].sort().join(",");
+  useEffect(() => {
+    session?.setPresence({
+      recording: {
+        armed: armedKey ? armedKey.split(",") : [],
+        active: transport.recording,
+        startTick: recordStartTick,
+      },
+    });
+  }, [session, armedKey, transport.recording, recordStartTick]);
+
+  const armedBy = useMemo(() => {
+    const map = new Map<Id, { name: string; color: string; active: boolean }[]>();
+    for (const p of peers) {
+      for (const id of p.recording?.armed ?? []) {
+        const list = map.get(id) ?? [];
+        list.push({ name: p.user.name, color: p.user.color, active: !!p.recording?.active });
+        map.set(id, list);
+      }
+    }
+    return map;
+  }, [peers]);
+
+  const liveTakes: LiveTake[] = [];
+  if (transport.recording && takeTracks) {
+    const end = tempo.secondsToTick(transport.seconds);
+    for (const trackId of takeTracks) {
+      liveTakes.push({ trackId, startTick: recordStartTick ?? end, endTick: end, label: "Recording" });
+    }
+  }
+  for (const p of peers) {
+    const rec = p.recording;
+    if (!rec?.active || rec.startTick === null) continue;
+    const end = peerPlayheadTick(p, tempo) ?? rec.startTick;
+    for (const trackId of rec.armed) {
+      liveTakes.push({ trackId, startTick: rec.startTick, endTick: end, label: `${p.user.name} recording` });
+    }
+  }
+
   // ------------------------------------------------------------ transport
 
   const playPause = useCallback(() => {
+    if (recordingNow) {
+      void stopRecording(true);
+      return;
+    }
     (transport.playing ? engine.pause() : engine.play()).catch((e) => flash(String(e)));
-  }, [transport.playing, flash]);
+  }, [transport.playing, recordingNow, stopRecording, flash]);
 
   const seek = useCallback((secs: number) => {
     engine.seek(Math.max(0, secs)).catch(() => {});
@@ -304,6 +504,10 @@ export default function App() {
 
   const switchDoc = useCallback(
     (next: Y.Doc, paths: Map<Id, string> = new Map()) => {
+      // A take in progress belongs to the old project; drop it.
+      void engine.stopRecording(true).catch(() => {});
+      setTakeTracks(null);
+      setArmed(new Map());
       void engine.pause();
       seek(0);
       replaceDoc(next);
@@ -434,6 +638,9 @@ export default function App() {
       } else if (e.code === "Space") {
         e.preventDefault();
         playPause();
+      } else if (key === "r" && !mod && engine.native) {
+        e.preventDefault();
+        toggleRecord();
       } else if (key === "home" || key === "enter") {
         e.preventDefault();
         seek(0);
@@ -455,7 +662,20 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [doc, undo, selection, playPause, seek, saveProject, openProject, tempo, transport.seconds, zoomBy, flash]);
+  }, [
+    doc,
+    undo,
+    selection,
+    playPause,
+    toggleRecord,
+    seek,
+    saveProject,
+    openProject,
+    tempo,
+    transport.seconds,
+    zoomBy,
+    flash,
+  ]);
 
   // ---------------------------------------------------------------- render
 
@@ -490,6 +710,18 @@ export default function App() {
         onZoom={setPxPerQuarter}
         following={following}
         onFollow={setFollowing}
+        record={
+          <RecordPanel
+            settings={recordSettings}
+            onSettings={setRecordSettings}
+            input={input}
+            inputError={inputError}
+            transport={transport}
+            canRecord={engine.native}
+            onRecord={toggleRecord}
+            listDevices={engine.listInputDevices}
+          />
+        }
         collab={
           <CollabPanel
             settings={collabSettings}
@@ -518,13 +750,16 @@ export default function App() {
         onSelect={setSelection}
         onSeek={seek}
         onAddTrack={() => addTrack(doc)}
+        armFor={armFor}
+        armedBy={armedBy}
+        liveTakes={liveTakes}
         playheadSeconds={playheadSeconds}
         following={following && transport.playing}
       />
       <footer className="statusbar">
         <span className={audioInfo?.device ? "ok" : "warn"}>{status}</span>
         <span className="hint">
-          Space play · S split · ⌘/Ctrl+D duplicate · Del delete · Alt-drag to bypass snap
+          Space play · R record · S split · ⌘/Ctrl+D duplicate · Del delete · Alt-drag to bypass snap
         </span>
         {busy && <span className="busy">{busy}</span>}
         {waitingCount > 0 && <span className="busy">Fetching {waitingCount} audio file(s)…</span>}

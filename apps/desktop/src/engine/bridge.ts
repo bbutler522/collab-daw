@@ -14,6 +14,62 @@ export interface TransportState {
   seconds: number;
   peakL: number;
   peakR: number;
+  recording: boolean;
+  countingIn: boolean;
+  /** Count-in time left. */
+  countInSeconds: number;
+  /** Where the current take started (meaningful while recording). */
+  recordStartSeconds: number;
+  inputPeakL: number;
+  inputPeakR: number;
+  /** Output plus input latency the devices report. */
+  latencyMs: number;
+}
+
+export const STOPPED: TransportState = {
+  playing: false,
+  frame: 0,
+  seconds: 0,
+  peakL: 0,
+  peakR: 0,
+  recording: false,
+  countingIn: false,
+  countInSeconds: 0,
+  recordStartSeconds: 0,
+  inputPeakL: 0,
+  inputPeakR: 0,
+  latencyMs: 0,
+};
+
+export interface InputDevice {
+  id: string;
+  name: string;
+  /** Most channels the device offers. */
+  channels: number;
+  isDefault: boolean;
+}
+
+/** The input that's open. */
+export interface InputStatus {
+  id: string;
+  name: string;
+  channels: number;
+}
+
+/** A track to record onto, and which input channels (zero-based). */
+export interface TakeTarget {
+  trackId: string;
+  channels: number[];
+  /** File name for the take. */
+  name: string;
+}
+
+export interface RecordedTake {
+  trackId: string;
+  asset: Asset;
+  peaks: Peaks;
+  startTick: number;
+  lengthTicks: number;
 }
 
 export interface AudioInfo {
@@ -50,6 +106,16 @@ export interface EngineBridge {
   fetchAsset(server: AssetServer, sha256: string, name: string): Promise<void>;
   /** Uploads a cached asset; resolves true if bytes were sent, false if the server had it. */
   uploadAsset(server: AssetServer, sha256: string): Promise<boolean>;
+  /** A waveform, from the cache or (with a server) downloaded. */
+  loadPeaks(peaksKey: string, server: AssetServer | null): Promise<Peaks>;
+  listInputDevices(): Promise<InputDevice[]>;
+  /** Opens an input; null closes it. */
+  setInputDevice(id: string | null): Promise<InputStatus | null>;
+  setMetronome(enabled: boolean, volume: number): Promise<void>;
+  /** Records onto `targets` from the playhead, after a count-in if stopped. */
+  startRecording(targets: TakeTarget[], countInBars: number, offsetMs: number): Promise<void>;
+  /** Stops recording (and the transport, with `pause`); returns the takes. */
+  stopRecording(pause: boolean): Promise<RecordedTake[]>;
   updateProject(project: ProjectJSON): Promise<void>;
   play(): Promise<void>;
   pause(): Promise<void>;
@@ -68,6 +134,14 @@ const tauriBridge: EngineBridge = {
     invoke("fetch_asset", { server: server.url, token: server.token, sha256, name }),
   uploadAsset: (server, sha256) =>
     invoke("upload_asset", { server: server.url, token: server.token, sha256 }),
+  loadPeaks: (peaksKey, server) =>
+    invoke("load_peaks", { peaksKey, server: server?.url ?? null, token: server?.token ?? null }),
+  listInputDevices: () => invoke("list_input_devices"),
+  setInputDevice: (id) => invoke("set_input_device", { id }),
+  setMetronome: (enabled, volume) => invoke("set_metronome", { enabled, volume }),
+  startRecording: (targets, countInBars, offsetMs) =>
+    invoke("start_recording", { targets, countInBars, offsetMs }),
+  stopRecording: (pause) => invoke("stop_recording", { pause }),
   updateProject: (project) => invoke("update_project", { project }),
   play: () => invoke("play"),
   pause: () => invoke("pause"),
@@ -93,6 +167,12 @@ function browserBridge(): EngineBridge {
     loadCachedAudio: unavailable,
     fetchAsset: unavailable,
     uploadAsset: unavailable,
+    loadPeaks: unavailable,
+    listInputDevices: async () => [],
+    setInputDevice: unavailable,
+    setMetronome: async () => {},
+    startRecording: unavailable,
+    stopRecording: async () => [],
     updateProject: async () => {},
     play: async () => {
       if (!playing) {
@@ -111,7 +191,7 @@ function browserBridge(): EngineBridge {
     onTransport(cb) {
       const id = setInterval(() => {
         const s = now();
-        cb({ playing, frame: Math.round(s * 48000), seconds: s, peakL: 0, peakR: 0 });
+        cb({ ...STOPPED, playing, frame: Math.round(s * 48000), seconds: s });
       }, 33);
       return () => clearInterval(id);
     },

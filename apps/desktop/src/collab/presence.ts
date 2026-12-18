@@ -14,6 +14,12 @@ export interface LocalPresence {
   selection: { trackId: Id; clipId: Id } | null;
   /** Where their transport is. While playing it is sent a few times a second. */
   playhead: { tick: number; playing: boolean } | null;
+  /**
+   * Tracks they have armed, and whether they're recording now (with the
+   * take's start). Arming is per person: it says which tracks *their*
+   * input will record onto, so it lives here and not in the document.
+   */
+  recording?: { armed: Id[]; active: boolean; startTick: number | null } | null;
 }
 
 export interface Peer extends LocalPresence {

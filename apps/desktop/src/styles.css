@@ -361,3 +361,99 @@ button.primary:hover:not(:disabled) { background: #075985; }
 .peer-select-tag { top: -1px; right: 2px; pointer-events: none; z-index: 1; }
 .clip-label.waiting { font-style: italic; }
 .clip.waiting { background: repeating-linear-gradient(45deg, #141c2c 0 8px, #101726 8px 16px); }
+
+/* ------------------------------------------------------------ recording */
+
+.record { gap: 6px; align-items: center; }
+.record-button {
+  width: 30px;
+  font-size: 15px;
+  line-height: 1;
+  color: #f87171;
+}
+.record-button.recording { background: #7f1d1d; border-color: #ef4444; color: #fff; animation: rec-pulse 1s infinite; }
+.record-button.counting { background: #78350f; border-color: #f59e0b; color: #fde68a; }
+@keyframes rec-pulse { 50% { opacity: 0.6; } }
+.count-in { font-size: 11px; color: #fbbf24; font-variant-numeric: tabular-nums; }
+.toggle.metronome { font-size: 14px; }
+.toggle.metronome.on { background: #1e3a8a; border-color: #60a5fa; color: #dbeafe; }
+.record select, .arm-input {
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 2px 4px;
+  font-size: 11px;
+}
+.input-setup { position: relative; }
+.input-button { display: flex; align-items: center; gap: 6px; }
+.input-button.on { border-color: #065f46; }
+.input-button.error { border-color: var(--danger); color: var(--danger); }
+.input-meter { display: flex; gap: 1px; width: 7px; height: 14px; align-items: flex-end; }
+.input-meter span { flex: 1; background: #10b981; min-height: 1px; }
+.popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  z-index: 20;
+  width: 320px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+}
+.popover label { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted); }
+.popover select { width: 100%; padding: 5px 6px; font-size: 12px; }
+.popover input[type="number"] {
+  width: 64px;
+  background: #05080e;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 4px 6px;
+  color: var(--text);
+}
+.popover .row { display: flex; gap: 6px; align-items: center; }
+.popover small { color: var(--muted); font-size: 10px; line-height: 1.4; }
+.record-error { color: var(--danger); font-size: 12px; }
+.input-level { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--muted); }
+.meter.wide { flex: 1; width: auto; }
+.latency { color: var(--text); font-variant-numeric: tabular-nums; }
+
+.toggle.arm.on { background: #7f1d1d; border-color: #ef4444; color: #fecaca; }
+.arm-row { display: flex; gap: 4px; align-items: center; height: 18px; overflow: hidden; }
+.arm-input { padding: 0 2px; height: 18px; }
+.armed-by {
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 14px;
+  padding: 0 4px;
+  border-radius: 3px;
+  color: #0b0f17;
+  background: var(--peer-color);
+  white-space: nowrap;
+}
+.armed-by.active { outline: 1px solid #ef4444; }
+
+/* A take being recorded, here or by someone else. */
+.live-take {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  border-radius: 6px;
+  border: 1px solid #ef4444;
+  background: repeating-linear-gradient(90deg, rgba(239, 68, 68, 0.28) 0 2px, rgba(239, 68, 68, 0.18) 2px 6px);
+  pointer-events: none;
+  z-index: 1;
+}
+.live-take span {
+  position: absolute;
+  top: 2px;
+  left: 6px;
+  font-size: 11px;
+  color: #fecaca;
+  white-space: nowrap;
+}

@@ -28,6 +28,11 @@ import {
 
 /** Transaction origin for this user's edits; the undo manager tracks it. */
 export const LOCAL_ORIGIN = "local-user";
+/**
+ * Origin for bookkeeping this machine does on its own (filling in a missing
+ * waveform key). Not undoable and doesn't mark the project unsaved.
+ */
+export const BACKGROUND_ORIGIN = "background";
 
 export const TRACK_COLORS = [
   "#38bdf8",
@@ -229,6 +234,45 @@ export function addAsset(doc: Y.Doc, asset: Asset) {
     // Content-addressed: re-importing the same file is a no-op.
     if (!assets(doc).has(asset.sha256)) assets(doc).set(asset.sha256, asset);
   });
+}
+
+/** Records where an asset's waveform is stored, if nobody has yet. */
+export function setAssetPeaksKey(doc: Y.Doc, sha256: Id, peaksKey: string) {
+  doc.transact(() => {
+    const a = assets(doc).get(sha256);
+    if (a && !a.peaksKey) assets(doc).set(sha256, { ...a, peaksKey });
+  }, BACKGROUND_ORIGIN);
+}
+
+/** A finished take: its audio and where its clip goes. */
+export interface TakeClip {
+  trackId: Id;
+  asset: Asset;
+  startTick: number;
+  lengthTicks: number;
+}
+
+/**
+ * Adds recorded takes as clips, all in one undo step. Takes for tracks that
+ * were deleted while recording get a new track. Returns the clip ids.
+ */
+export function addTakes(doc: Y.Doc, takes: TakeClip[]): { trackId: Id; clipId: Id }[] {
+  return edit(doc, () =>
+    takes.map((t) => {
+      addAsset(doc, t.asset);
+      const trackId = tracks(doc).has(t.trackId)
+        ? t.trackId
+        : addTrack(doc, { name: t.asset.name.replace(/\.[^.]+$/, "") });
+      const clipId = addClip(doc, trackId, {
+        startTick: t.startTick,
+        lengthTicks: t.lengthTicks,
+        offsetTicks: 0,
+        gainDb: 0,
+        source: { kind: "audio", assetId: t.asset.sha256 },
+      });
+      return { trackId, clipId };
+    }),
+  );
 }
 
 export function addClip(doc: Y.Doc, trackId: Id, clip: Clip, id: Id = newId()): Id {

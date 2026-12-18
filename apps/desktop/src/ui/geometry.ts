@@ -3,7 +3,7 @@
 
 import type { TempoMap } from "../project/tempo";
 
-export const TRACK_HEIGHT = 84;
+export const TRACK_HEIGHT = 100;
 export const HEADER_WIDTH = 248;
 export const RULER_HEIGHT = 32;
 export const MIN_PX_PER_QUARTER = 6;

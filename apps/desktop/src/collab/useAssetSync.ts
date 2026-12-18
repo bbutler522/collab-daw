@@ -11,6 +11,12 @@
 // While connected, every asset this machine has is uploaded once per
 // session. The server skips ones it already has, so this costs one small
 // request per asset.
+//
+// Waveforms ("peaks") travel the same way but go first: an asset's peaks
+// file is uploaded before its audio, and fetched before its audio, so a
+// collaborator's clip draws its waveform while the audio is still on the
+// way. Assets from before milestone 3 have no peaks key; the first machine
+// that has the audio fills it in.
 
 import { useEffect, useRef, useState } from "react";
 import {
@@ -20,7 +26,7 @@ import {
   isNotCached,
   isNotOnServer,
 } from "../engine/bridge";
-import type { Asset, Id } from "../project/types";
+import type { Asset, Id, Peaks } from "../project/types";
 
 export type AssetStatus = "ready" | "loading" | "downloading" | "waiting" | "missing";
 
@@ -32,17 +38,33 @@ interface Options {
   server: AssetServer | null;
   legacyPaths: Map<Id, string>;
   onLoaded(loaded: LoadedAudio): void;
+  /** A waveform arrived ahead of its audio. */
+  onPeaks(sha256: Id, peaks: Peaks): void;
+  /** This machine computed the waveform of an asset that had no peaks key. */
+  onPeaksKey(sha256: Id, peaksKey: string): void;
   onError(message: string): void;
 }
 
-export function useAssetSync({ assets, server, legacyPaths, onLoaded, onError }: Options) {
+const peaksSha = (key: string) => key.replace(/^peaks\//, "");
+
+export function useAssetSync({
+  assets,
+  server,
+  legacyPaths,
+  onLoaded,
+  onPeaks,
+  onPeaksKey,
+  onError,
+}: Options) {
   const [status, setStatus] = useState<Map<Id, AssetStatus>>(new Map());
   const statusRef = useRef(status);
   const inFlight = useRef(new Set<Id>());
   const uploaded = useRef(new Set<string>());
   const [retryTick, setRetryTick] = useState(0);
-  const callbacks = useRef({ onLoaded, onError });
-  callbacks.current = { onLoaded, onError };
+  const callbacks = useRef({ onLoaded, onPeaks, onPeaksKey, onError });
+  callbacks.current = { onLoaded, onPeaks, onPeaksKey, onError };
+  /** Peaks keys loaded or being loaded. */
+  const peaksDone = useRef(new Set<string>());
 
   const set = (id: Id, s: AssetStatus) => {
     const next = new Map(statusRef.current).set(id, s);
@@ -55,11 +77,32 @@ export function useAssetSync({ assets, server, legacyPaths, onLoaded, onError }:
   const serverKey = server ? `${server.url}|${server.token ?? ""}` : "";
   useEffect(() => {
     uploaded.current = new Set();
+    peaksDone.current = new Set();
     const next = new Map(statusRef.current);
     for (const [id, s] of next) if (s === "missing" || s === "waiting") next.delete(id);
     statusRef.current = next;
     setStatus(next);
   }, [serverKey, legacyPaths]);
+
+  // Waveforms first: small, and they let clips draw before the audio lands.
+  useEffect(() => {
+    if (!engine.native) return;
+    for (const asset of Object.values(assets)) {
+      const key = asset.peaksKey;
+      if (!key || peaksDone.current.has(key) || statusRef.current.get(asset.sha256) === "ready") {
+        continue;
+      }
+      peaksDone.current.add(key);
+      engine.loadPeaks(key, server).then(
+        (peaks) => callbacks.current.onPeaks(asset.sha256, peaks),
+        (e) => {
+          // Not uploaded yet, or not cached and offline: try again later.
+          peaksDone.current.delete(key);
+          if (!isNotOnServer(e) && !isNotCached(e)) console.warn("peaks", key, e);
+        },
+      );
+    }
+  }, [assets, server, retryTick]);
 
   // Load whatever isn't loaded yet.
   useEffect(() => {
@@ -75,6 +118,9 @@ export function useAssetSync({ assets, server, legacyPaths, onLoaded, onError }:
           const loaded = await loadOne(asset, server, legacyPaths.get(id), () => set(id, "downloading"));
           callbacks.current.onLoaded(loaded);
           set(id, "ready");
+          if (!asset.peaksKey && loaded.asset.peaksKey) {
+            callbacks.current.onPeaksKey(id, loaded.asset.peaksKey);
+          }
         } catch (e) {
           if (isNotOnServer(e)) {
             set(id, "waiting");
@@ -91,17 +137,28 @@ export function useAssetSync({ assets, server, legacyPaths, onLoaded, onError }:
     // retryTick re-runs this effect for assets still waiting on an upload.
   }, [assets, server, legacyPaths, retryTick]);
 
-  // Upload what this machine has.
+  // Upload what this machine has: each asset's waveform, then its audio.
   useEffect(() => {
     if (!server || !engine.native) return;
     for (const [id, s] of status) {
-      const key = `${serverKey}|${id}`;
-      if (s !== "ready" || uploaded.current.has(key)) continue;
-      uploaded.current.add(key);
-      engine.uploadAsset(server, id).catch((e) => {
-        uploaded.current.delete(key);
-        callbacks.current.onError(`Couldn't upload ${assets[id]?.name ?? id}: ${e}`);
-      });
+      if (s !== "ready") continue;
+      const blobs = [assets[id]?.peaksKey && peaksSha(assets[id].peaksKey!), id].filter(
+        (b): b is string => !!b,
+      );
+      const pending = blobs.filter((b) => !uploaded.current.has(`${serverKey}|${b}`));
+      if (pending.length === 0) continue;
+      for (const b of pending) uploaded.current.add(`${serverKey}|${b}`);
+      void (async () => {
+        for (const b of pending) {
+          try {
+            await engine.uploadAsset(server, b);
+          } catch (e) {
+            uploaded.current.delete(`${serverKey}|${b}`);
+            callbacks.current.onError(`Couldn't upload ${assets[id]?.name ?? id}: ${e}`);
+            return;
+          }
+        }
+      })();
     }
   }, [status, server, serverKey, assets]);
 

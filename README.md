@@ -4,8 +4,9 @@ A desktop digital audio workstation built for real-time collaboration: several
 people arranging, recording and mixing the same song at once, with every
 machine rendering the audio itself.
 
-**Status: milestone 2.** A timeline that imports, arranges and plays audio
-clips, and that several people can edit live through a small sync server.
+**Status: milestone 3.** A timeline that imports, records, arranges and plays
+audio clips, and that several people can edit live through a small sync
+server.
 Plugin hosting (VST3/CLAP) comes later; the code is structured for it. See
 [docs/architecture.md](docs/architecture.md).
 
@@ -24,6 +25,27 @@ Plugin hosting (VST3/CLAP) comes later; the code is structured for it. See
   file path, not copied; missing or changed files are flagged on open.
 - With no audio device the engine runs silently on a clock, so the app still
   works in CI and headless environments.
+
+### Recording
+
+- **Input** (next to the record button) picks the audio input and shows its
+  level. *Test tone (built in)* records a beeping tone without any hardware.
+- **R** on a track arms it; pick which input channel it records (or a stereo
+  pair). Several armed tracks record at once. Recording with nothing armed
+  makes a new track.
+- Record with the ● button or `R`: from a stopped transport it counts in (0,
+  1 or 2 bars of clicks), then records from the playhead. While playing it
+  punches in at once; ● again punches out and keeps playing, `Space` stops.
+- Takes are lined up with what you heard: the latency the devices report is
+  compensated automatically, plus an extra offset you can set for converter
+  delay that drivers don't report. Takes start on the grid exactly.
+- Metronome (♩) during playback and recording, with its own volume.
+- Takes are saved as 24-bit FLAC in the asset cache and become clips, one
+  undo step per take. In a shared project they upload like imported audio.
+- Waveforms are small `peaks` files stored next to the audio. Collaborators
+  fetch them first, so a new take draws everywhere before its audio arrives.
+- Collaborators see which tracks you armed, and a live red region while you
+  record.
 
 ### Collaboration
 
@@ -45,7 +67,8 @@ Plugin hosting (VST3/CLAP) comes later; the code is structured for it. See
 
 ```
 crates/daw-model     Project document types (mirror of the Yjs doc), tempo map
-crates/daw-engine    Real-time audio engine: decode, compile, render, cpal output
+crates/daw-engine    Real-time audio engine: decode, compile, render, cpal output,
+                     input, recorder thread, take alignment and FLAC encoding
 crates/daw-assets    Local content-addressed asset cache, upload/download client
 apps/desktop         Tauri 2 app: React + TypeScript UI, Yjs document
   src/project        Yjs document, edit operations, undo, tempo map (TS)

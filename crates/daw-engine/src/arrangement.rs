@@ -38,11 +38,92 @@ pub struct RtTrack {
     pub clips: Vec<RtClip>,
 }
 
+/// A stretch of constant tempo and meter, for the metronome. Beat 0 of a
+/// segment is a downbeat.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClickSegment {
+    pub start_frame: f64,
+    pub frames_per_beat: f64,
+    pub beats_per_bar: u32,
+}
+
+/// Calls `f(frame, is_downbeat)` for every beat in `[from, to)` of `segments`
+/// (sorted by start). Beats land on the nearest whole frame.
+#[inline]
+pub fn for_each_beat(segments: &[ClickSegment], from: u64, to: u64, mut f: impl FnMut(u64, bool)) {
+    for (i, seg) in segments.iter().enumerate() {
+        let seg_end = segments
+            .get(i + 1)
+            .map_or(f64::INFINITY, |next| next.start_frame);
+        if seg_end <= from as f64 - 0.5
+            || seg.start_frame >= to as f64
+            || seg.frames_per_beat <= 0.0
+        {
+            continue;
+        }
+        let rel = (from as f64 - 0.5 - seg.start_frame).max(0.0);
+        let mut k = (rel / seg.frames_per_beat).floor() as u64;
+        loop {
+            let exact = seg.start_frame + k as f64 * seg.frames_per_beat;
+            if exact >= seg_end - 0.5 {
+                break;
+            }
+            let frame = exact.round() as u64;
+            if frame >= to {
+                break;
+            }
+            if frame >= from {
+                f(frame, k.is_multiple_of(u64::from(seg.beats_per_bar.max(1))));
+            }
+            k += 1;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Arrangement {
     pub sample_rate: u32,
     pub tracks: Vec<RtTrack>,
     pub end_frame: u64,
+    /// Beat grid for the metronome.
+    pub clicks: Vec<ClickSegment>,
+}
+
+/// The metronome grid of a tempo map: one segment per tempo point, with
+/// beats in the time signature's unit (eighths in 6/8).
+pub fn click_segments(project: &Project, sample_rate: u32) -> Vec<ClickSegment> {
+    let tempo = project.tempo();
+    let sr = f64::from(sample_rate);
+    let mut points: Vec<_> = project
+        .tempo_map
+        .iter()
+        .filter(|p| p.bpm.is_finite() && p.bpm > 0.0)
+        .copied()
+        .collect();
+    points.sort_by_key(|p| p.tick);
+    points.dedup_by_key(|p| p.tick);
+    if points.first().is_none_or(|p| p.tick > 0) {
+        let mut first = points.first().copied().unwrap_or(daw_model::TempoPoint {
+            tick: 0,
+            bpm: 120.0,
+            time_sig: [4, 4],
+        });
+        first.tick = 0;
+        first.time_sig = [4, 4];
+        points.insert(0, first);
+    }
+    points
+        .iter()
+        .map(|p| {
+            let [num, den] = p.time_sig;
+            let den = if den == 0 { 4 } else { den };
+            ClickSegment {
+                start_frame: tempo.tick_to_seconds(p.tick) * sr,
+                frames_per_beat: 60.0 / p.bpm * 4.0 / f64::from(den) * sr,
+                beats_per_bar: num.max(1),
+            }
+        })
+        .collect()
 }
 
 /// Balance-style pan: centre is unity on both sides, so a stereo file is not
@@ -131,6 +212,7 @@ impl Arrangement {
             sample_rate,
             tracks,
             end_frame,
+            clicks: click_segments(project, sample_rate),
         }
     }
 }
@@ -151,6 +233,7 @@ pub(crate) mod tests {
                 sample_rate: 1000,
                 channels: 1,
                 storage_key: String::new(),
+                peaks_key: None,
             },
         );
         let mut track = Track {
@@ -233,6 +316,40 @@ pub(crate) mod tests {
             a.tracks[0].clips.is_empty(),
             "only the soloed track remains"
         );
+    }
+
+    #[test]
+    fn beat_grid_follows_tempo_and_meter() {
+        let mut p = project_with_clip(0, 960, 0);
+        // 120 BPM 4/4 for one bar (2 s), then 60 BPM in 6/8 (eighths, 0.5 s).
+        p.tempo_map.push(daw_model::TempoPoint {
+            tick: 3840,
+            bpm: 60.0,
+            time_sig: [6, 8],
+        });
+        let segs = click_segments(&p, 1000);
+        assert_eq!(segs.len(), 2);
+        let mut beats = Vec::new();
+        for_each_beat(&segs, 0, 4000, |f, down| beats.push((f, down)));
+        assert_eq!(
+            beats,
+            vec![
+                (0, true),
+                (500, false),
+                (1000, false),
+                (1500, false),
+                (2000, true),
+                (2500, false),
+                (3000, false),
+                (3500, false),
+            ]
+        );
+        // Block boundaries never drop or repeat a beat.
+        let mut split = Vec::new();
+        for (a, b) in [(0, 499), (499, 501), (501, 2000), (2000, 4000)] {
+            for_each_beat(&segs, a, b, |f, down| split.push((f, down)));
+        }
+        assert_eq!(split, beats);
     }
 
     #[test]

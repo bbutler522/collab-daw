@@ -111,6 +111,12 @@ pub struct Asset {
     /// Object storage key, `assets/<sha256>`. Each machine resolves it
     /// through its local asset cache (`daw-assets`), never a local path.
     pub storage_key: String,
+    /// Waveform overview, `peaks/<sha256 of the peaks file>`, stored in the
+    /// same content-addressed storage as audio. Small, so collaborators fetch
+    /// it first and draw the clip before the audio arrives. Missing on assets
+    /// added before milestone 3; any machine with the audio fills it in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peaks_key: Option<String>,
 }
 
 impl Asset {

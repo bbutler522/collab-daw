@@ -57,6 +57,12 @@ export interface Asset {
   channels: number;
   /** Object storage key, `assets/<sha256>`. Each machine resolves it through its own cache. */
   storageKey: string;
+  /**
+   * Waveform overview, `peaks/<sha256 of the peaks file>`, in the same
+   * storage. Fetched before the audio so clips draw right away. Missing on
+   * assets from before milestone 3 until a machine with the audio adds it.
+   */
+  peaksKey?: string;
 }
 
 export interface ProjectJSON {
