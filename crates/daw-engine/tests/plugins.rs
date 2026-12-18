@@ -286,6 +286,13 @@ fn parameter_changes_from_the_plugin_come_back_as_events() {
     let slot = instrument_slot("k");
     engine.set_project(&synth_project(&[("0", 0.5)])).unwrap();
     wait_ready(&mut engine, &mut r, &slot);
+    // Let the document's values reach the plugin first, so they can't land
+    // after its own change below.
+    for _ in 0..10 {
+        render(&mut r, 1024);
+        engine.poll_plugins();
+        std::thread::sleep(Duration::from_millis(10));
+    }
     engine.set_midi_target(Some("k".into())).unwrap();
     engine
         .midi(daw_engine::MidiEvent {

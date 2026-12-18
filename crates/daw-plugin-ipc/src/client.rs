@@ -276,6 +276,17 @@ impl RtPlugin {
         self.shared.dead.load(Ordering::Acquire)
     }
 
+    /// The block counters (request, response, blocks processed), for
+    /// diagnosing a host that stopped answering.
+    pub fn counters(&self) -> (u32, u32, u64) {
+        let h = self.shared.map.header();
+        (
+            h.request.load(Ordering::Acquire),
+            h.response.load(Ordering::Acquire),
+            h.processed.load(Ordering::Relaxed),
+        )
+    }
+
     /// Latency the plugin last reported, in frames.
     pub fn latency(&self) -> u32 {
         self.shared.map.header().latency.load(Ordering::Relaxed)

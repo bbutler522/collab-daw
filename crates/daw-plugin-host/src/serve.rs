@@ -237,7 +237,9 @@ fn spawn_stdin_reader(send: impl Fn(MainMsg) -> bool + Send + 'static) {
 fn audio_loop(shared: &Shared) {
     let header = shared.map.header();
     let s = shared.map.ptr();
-    let mut last = header.request.load(Ordering::Acquire);
+    // The last block answered, not the last one asked for: this thread can
+    // start after the app has already sent its first block.
+    let mut last = header.response.load(Ordering::Acquire);
     // Promoted on the first real-time block, when the block size is known.
     let mut realtime: Option<audio_thread_priority::RtPriorityHandle> = None;
     let mut tried_realtime = false;

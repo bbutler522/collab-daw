@@ -63,7 +63,7 @@ fn process(h: &HostProcess, l: &mut [f32], r: &mut [f32], events: &[ShmEvent]) {
             RtOutcome::Late if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(5))
             }
-            other => panic!("{other:?}"),
+            other => panic!("{other:?} with counters {:?}", rt.counters()),
         }
     }
 }
