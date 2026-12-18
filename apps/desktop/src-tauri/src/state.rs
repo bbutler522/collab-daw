@@ -1,7 +1,10 @@
 use daw_assets::AssetCache;
+use daw_engine::input_device::InputHandle;
 use daw_engine::null_output::{start_null_output, NullOutput};
+use daw_engine::recorder::Recorder;
 use daw_engine::{Engine, TransportState};
 use serde::Serialize;
+use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
 /// Keeps whichever output is driving the engine alive (held, never read).
@@ -19,52 +22,131 @@ pub struct AudioInfo {
     pub error: Option<String>,
 }
 
+/// The input that's open, as the UI sees it.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InputStatus {
+    pub id: String,
+    pub name: String,
+    pub channels: u16,
+}
+
+/// What a take records onto: a track, and which input channels.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TakeTarget {
+    pub track_id: String,
+    /// Zero-based input channels: one for mono, two for stereo.
+    pub channels: Vec<usize>,
+    /// File name for the take, e.g. "Vocals take 3.flac".
+    pub name: String,
+}
+
+/// A take in progress.
+pub struct ActiveTake {
+    pub started_before: u64,
+    pub raw_path: PathBuf,
+    pub targets: Vec<TakeTarget>,
+    pub offset_ms: f64,
+}
+
+pub struct Input {
+    /// Keeps the stream open (held, never read).
+    pub _handle: InputHandle,
+    pub status: InputStatus,
+}
+
+/// Everything sent with each transport event.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransportEvent {
+    #[serde(flatten)]
+    pub transport: TransportState,
+    pub input_peak_l: f32,
+    pub input_peak_r: f32,
+    /// Output plus input latency the devices report.
+    pub latency_ms: f64,
+}
+
 pub struct AppState {
     engine: Mutex<Engine>,
     pub info: AudioInfo,
     /// Audio files on this machine, by SHA-256.
     pub cache: AssetCache,
+    /// Raw takes while recording, and FLAC files before they enter the cache.
+    pub takes_dir: PathBuf,
+    pub recorder: Recorder,
+    pub input: Mutex<Option<Input>>,
+    pub take: Mutex<Option<ActiveTake>>,
     _output: Output,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    // A panic while holding a lock leaves the data usable; recover.
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl AppState {
     /// Opens the default audio device, falling back to a silent clock so the
     /// app still works on machines with no output.
-    pub fn start(cache: AssetCache) -> Self {
-        match daw_engine::output::start_default_output() {
-            Ok((engine, handle)) => Self {
-                info: AudioInfo {
+    pub fn start(cache: AssetCache, takes_dir: PathBuf) -> Self {
+        let (engine, info, output) = match daw_engine::output::start_default_output() {
+            Ok((engine, handle)) => (
+                engine,
+                AudioInfo {
                     device: Some(handle.device_name.clone()),
                     sample_rate: handle.sample_rate,
                     error: None,
                 },
-                engine: Mutex::new(engine),
-                cache,
-                _output: Output::Device(handle),
-            },
+                Output::Device(handle),
+            ),
             Err(e) => {
                 log::warn!("no audio output, running silently: {e}");
                 let (engine, null) = start_null_output(48_000);
-                Self {
-                    info: AudioInfo {
+                (
+                    engine,
+                    AudioInfo {
                         device: None,
                         sample_rate: 48_000,
                         error: Some(e.to_string()),
                     },
-                    engine: Mutex::new(engine),
-                    cache,
-                    _output: Output::Null(null),
-                }
+                    Output::Null(null),
+                )
             }
+        };
+        Self {
+            engine: Mutex::new(engine),
+            info,
+            cache,
+            takes_dir,
+            recorder: Recorder::spawn(),
+            input: Mutex::new(None),
+            take: Mutex::new(None),
+            _output: output,
         }
     }
 
     pub fn engine(&self) -> MutexGuard<'_, Engine> {
-        // A panic while holding the lock leaves the engine usable; recover.
-        self.engine.lock().unwrap_or_else(|e| e.into_inner())
+        lock(&self.engine)
     }
 
-    pub fn transport(&self) -> TransportState {
-        self.engine().transport()
+    pub fn input(&self) -> MutexGuard<'_, Option<Input>> {
+        lock(&self.input)
+    }
+
+    pub fn take(&self) -> MutexGuard<'_, Option<ActiveTake>> {
+        lock(&self.take)
+    }
+
+    pub fn transport(&self) -> TransportEvent {
+        let engine = self.engine();
+        let (input_peak_l, input_peak_r) = engine.input().take_peaks();
+        TransportEvent {
+            transport: engine.transport(),
+            input_peak_l,
+            input_peak_r,
+            latency_ms: f64::from(engine.measured_latency_frames()) * 1000.0
+                / f64::from(self.info.sample_rate),
+        }
     }
 }

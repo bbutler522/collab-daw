@@ -2,13 +2,17 @@
 
 use crate::arrangement::Arrangement;
 use crate::decode::{self, DecodeError};
-use crate::renderer::{Command, Renderer, Shared, TransportState};
+use crate::input::InputShared;
+use crate::recording::RecordMarks;
+use crate::renderer::{Command, CountIn, Renderer, Shared, TransportState};
 use crate::{AudioData, Peaks};
 use daw_model::{Asset, Project};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const QUEUE_DEPTH: usize = 256;
 /// Source frames summarised by each waveform peak.
@@ -20,6 +24,8 @@ pub enum EngineError {
     Decode(#[from] DecodeError),
     #[error("the audio thread is not keeping up with commands")]
     QueueFull,
+    #[error("the audio thread did not respond")]
+    Timeout,
 }
 
 /// A decoded file ready to be inserted into the engine. Produced off the
@@ -37,6 +43,9 @@ pub struct Engine {
     commands: Producer<Command>,
     garbage: Consumer<Box<Arrangement>>,
     shared: Arc<Shared>,
+    input: Arc<InputShared>,
+    /// Commands pushed so far; compared with `Shared::processed`.
+    sent: u64,
     assets: HashMap<String, Arc<AudioData>>,
     /// The most recent project, so newly loaded assets can be compiled in.
     project: Option<Project>,
@@ -48,12 +57,21 @@ impl Engine {
         let (cmd_tx, cmd_rx) = RingBuffer::new(QUEUE_DEPTH);
         let (gc_tx, gc_rx) = RingBuffer::new(QUEUE_DEPTH);
         let shared = Arc::new(Shared::new());
-        let renderer = Renderer::new(cmd_rx, gc_tx, Arc::clone(&shared), sample_rate);
+        let input = Arc::new(InputShared::default());
+        let renderer = Renderer::new(
+            cmd_rx,
+            gc_tx,
+            Arc::clone(&shared),
+            Arc::clone(&input),
+            sample_rate,
+        );
         let engine = Self {
             sample_rate,
             commands: cmd_tx,
             garbage: gc_rx,
             shared,
+            input,
+            sent: 0,
             assets: HashMap::new(),
             project: None,
         };
@@ -79,9 +97,11 @@ impl Engine {
             sample_rate: native.sample_rate,
             channels: native.num_channels() as u16,
             storage_key: path.to_string_lossy().into_owned(),
+            peaks_key: None,
         };
+        // From the native audio, so every machine computes identical peaks.
+        let peaks = Peaks::compute(&native, SAMPLES_PER_PEAK);
         let audio = Arc::new(native.resampled(engine_rate));
-        let peaks = Peaks::compute(&audio, SAMPLES_PER_PEAK);
         Ok(PreparedAsset {
             asset,
             audio,
@@ -128,6 +148,93 @@ impl Engine {
         self.send(Command::Seek(frame))
     }
 
+    /// The tempo map of the most recent project.
+    pub fn tempo(&self) -> daw_model::TempoMap {
+        match &self.project {
+            Some(p) => p.tempo(),
+            None => Project::new("").tempo(),
+        }
+    }
+
+    /// Input state shared with input streams and the renderer.
+    pub fn input(&self) -> &Arc<InputShared> {
+        &self.input
+    }
+
+    /// Output plus input latency the devices report, in frames.
+    pub fn measured_latency_frames(&self) -> u32 {
+        self.shared.output_latency.load(Ordering::Relaxed)
+            + self.input.latency_frames.load(Ordering::Relaxed)
+    }
+
+    pub fn set_metronome(&mut self, enabled: bool, gain: f32) -> Result<(), EngineError> {
+        self.send(Command::SetMetronome { enabled, gain })
+    }
+
+    /// The count-in for `bars` bars at the tempo and meter where the
+    /// transport is now.
+    pub fn count_in(&self, bars: u32) -> Option<CountIn> {
+        if bars == 0 {
+            return None;
+        }
+        let frame = self.shared.frame() as f64;
+        let clicks = match &self.project {
+            Some(p) => crate::arrangement::click_segments(p, self.sample_rate),
+            None => crate::arrangement::click_segments(&Project::new(""), self.sample_rate),
+        };
+        let seg = clicks
+            .iter()
+            .rev()
+            .find(|s| s.start_frame <= frame)
+            .or(clicks.first())?;
+        let beats = f64::from(bars * seg.beats_per_bar);
+        Some(CountIn {
+            frames: (beats * seg.frames_per_beat).round() as u64,
+            frames_per_beat: seg.frames_per_beat,
+            beats_per_bar: seg.beats_per_bar,
+        })
+    }
+
+    /// Starts recording at the playhead, after `count_in` if stopped.
+    /// Returns the take counter to pass to [`Engine::finish_recording`].
+    pub fn record(&mut self, count_in: Option<CountIn>) -> Result<u64, EngineError> {
+        let before = self.shared.rec_started.load(Ordering::Acquire);
+        self.send(Command::Record(count_in))?;
+        Ok(before)
+    }
+
+    /// Stops the transport (`pause`) or just the take, then waits for the
+    /// audio thread to publish where the take began and ended. Returns
+    /// `None` if recording never started (stopped during the count-in).
+    pub fn finish_recording(
+        &mut self,
+        started_before: u64,
+        pause: bool,
+    ) -> Result<Option<RecordMarks>, EngineError> {
+        self.send(if pause {
+            Command::Pause
+        } else {
+            Command::StopRecording
+        })?;
+        // Wait until the audio thread has handled everything sent so far.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while self.shared.processed.load(Ordering::Acquire) < self.sent {
+            if Instant::now() > deadline {
+                return Err(EngineError::Timeout);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if self.shared.rec_started.load(Ordering::Acquire) == started_before {
+            return Ok(None);
+        }
+        let (start_frame, start_input_frame, stop_frame) = self.shared.marks();
+        Ok(Some(RecordMarks {
+            start_frame,
+            start_input_frame,
+            stop_frame,
+        }))
+    }
+
     pub fn transport(&self) -> TransportState {
         self.shared.snapshot(self.sample_rate)
     }
@@ -143,6 +250,10 @@ impl Engine {
     }
 
     fn send(&mut self, cmd: Command) -> Result<(), EngineError> {
-        self.commands.push(cmd).map_err(|_| EngineError::QueueFull)
+        self.commands
+            .push(cmd)
+            .map_err(|_| EngineError::QueueFull)?;
+        self.sent += 1;
+        Ok(())
     }
 }

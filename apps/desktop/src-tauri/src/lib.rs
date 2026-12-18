@@ -16,8 +16,13 @@ pub fn run() {
         .setup(|app| {
             // Content-addressed audio cache: imported files are copied here
             // and collaborators' files are downloaded here.
-            let cache_dir = app.path().app_local_data_dir()?.join("assets");
-            let state = AppState::start(daw_assets::AssetCache::new(cache_dir));
+            let data_dir = app.path().app_local_data_dir()?;
+            let takes_dir = data_dir.join("takes");
+            commands::clean_takes_dir(&takes_dir);
+            let state = AppState::start(
+                daw_assets::AssetCache::new(data_dir.join("assets")),
+                takes_dir,
+            );
             app.manage(state);
 
             // Publish transport state ~30 times a second.
@@ -39,6 +44,12 @@ pub fn run() {
             commands::load_cached_audio,
             commands::fetch_asset,
             commands::upload_asset,
+            commands::load_peaks,
+            commands::list_input_devices,
+            commands::set_input_device,
+            commands::set_metronome,
+            commands::start_recording,
+            commands::stop_recording,
             commands::update_project,
             commands::play,
             commands::pause,

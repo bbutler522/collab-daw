@@ -20,15 +20,20 @@ pub mod arrangement;
 pub mod audio;
 pub mod decode;
 mod engine;
+pub mod input;
+#[cfg(feature = "device")]
+pub mod input_device;
 pub mod null_output;
 #[cfg(feature = "device")]
 pub mod output;
 pub mod peaks;
 pub mod processor;
+pub mod recorder;
+pub mod recording;
 pub mod renderer;
 
 pub use arrangement::Arrangement;
 pub use audio::AudioData;
 pub use engine::{Engine, EngineError, PreparedAsset};
 pub use peaks::Peaks;
-pub use renderer::{Renderer, TransportState};
+pub use renderer::{CountIn, Renderer, TransportState};

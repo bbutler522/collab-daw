@@ -1,11 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { type TransportState, engine } from "./bridge";
-
-const initial: TransportState = { playing: false, frame: 0, seconds: 0, peakL: 0, peakR: 0 };
+import { STOPPED, type TransportState, engine } from "./bridge";
 
 /** Latest engine transport state (about 30 updates a second). */
 export function useTransport(): TransportState {
-  const [state, setState] = useState(initial);
+  const [state, setState] = useState(STOPPED);
   useEffect(() => engine.onTransport(setState), []);
   return state;
 }

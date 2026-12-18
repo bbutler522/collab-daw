@@ -116,12 +116,18 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let channels = usize::from(config.channels);
+    let rate = f64::from(config.sample_rate);
     // Sized for very large device buffers so the callback never allocates.
     let mut buf = vec![0.0f32; 16_384 * channels];
     device
         .build_output_stream(
             *config,
-            move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+            move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+                // How long until what we write now is heard; recording uses
+                // it for latency compensation.
+                let ts = info.timestamp();
+                let latency = ts.playback.duration_since(ts.callback).as_secs_f64() * rate;
+                renderer.report_output_latency(latency as u32);
                 for chunk in data.chunks_mut(buf.len()) {
                     let tmp = &mut buf[..chunk.len()];
                     renderer.process(tmp, channels);

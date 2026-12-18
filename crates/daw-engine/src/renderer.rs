@@ -1,6 +1,7 @@
 //! The audio-thread half of the engine.
 
-use crate::arrangement::{Arrangement, RtClip};
+use crate::arrangement::{for_each_beat, Arrangement, ClickSegment, RtClip};
+use crate::input::InputShared;
 use crate::processor::AudioBlock;
 use rtrb::{Consumer, Producer};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -10,11 +11,28 @@ use std::sync::Arc;
 /// split, so scratch buffers can be allocated once up front.
 pub const MAX_BLOCK: usize = 2048;
 
+/// Clicks before recording starts, while the transport waits.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CountIn {
+    pub frames: u64,
+    pub frames_per_beat: f64,
+    pub beats_per_bar: u32,
+}
+
 pub enum Command {
     Play,
     Pause,
     Seek(u64),
     SetArrangement(Box<Arrangement>),
+    /// Start recording: after the count-in if the transport is stopped,
+    /// otherwise on the next block (punch in).
+    Record(Option<CountIn>),
+    /// Stop recording but keep playing (punch out).
+    StopRecording,
+    SetMetronome {
+        enabled: bool,
+        gain: f32,
+    },
 }
 
 /// State the audio thread publishes for the UI. Plain atomics: readers may
@@ -25,6 +43,22 @@ pub struct Shared {
     playing: AtomicBool,
     peak_l: AtomicU32,
     peak_r: AtomicU32,
+    /// Output latency the device last reported, in frames.
+    pub(crate) output_latency: AtomicU32,
+    recording: AtomicBool,
+    counting_in: AtomicBool,
+    /// Frames of count-in left.
+    count_in_left: AtomicU64,
+    /// Where the current (or last) take started and stopped. Written before
+    /// the matching epoch is bumped with Release ordering.
+    rec_start_frame: AtomicU64,
+    rec_start_input: AtomicU64,
+    rec_stop_frame: AtomicU64,
+    /// Bumped each time recording actually starts and stops.
+    pub(crate) rec_started: AtomicU64,
+    pub(crate) rec_stopped: AtomicU64,
+    /// Commands the audio thread has handled.
+    pub(crate) processed: AtomicU64,
 }
 
 impl Shared {
@@ -34,19 +68,48 @@ impl Shared {
             playing: AtomicBool::new(false),
             peak_l: AtomicU32::new(0),
             peak_r: AtomicU32::new(0),
+            output_latency: AtomicU32::new(0),
+            recording: AtomicBool::new(false),
+            counting_in: AtomicBool::new(false),
+            count_in_left: AtomicU64::new(0),
+            rec_start_frame: AtomicU64::new(0),
+            rec_start_input: AtomicU64::new(0),
+            rec_stop_frame: AtomicU64::new(0),
+            rec_started: AtomicU64::new(0),
+            rec_stopped: AtomicU64::new(0),
+            processed: AtomicU64::new(0),
         }
     }
 
     pub fn snapshot(&self, sample_rate: u32) -> TransportState {
         let frame = self.position.load(Ordering::Relaxed);
+        let sr = f64::from(sample_rate);
         TransportState {
             playing: self.playing.load(Ordering::Relaxed),
             frame,
-            seconds: frame as f64 / f64::from(sample_rate),
+            seconds: frame as f64 / sr,
             // Read-and-reset so the UI sees the loudest peak since it last looked.
             peak_l: f32::from_bits(self.peak_l.swap(0, Ordering::Relaxed)),
             peak_r: f32::from_bits(self.peak_r.swap(0, Ordering::Relaxed)),
+            recording: self.recording.load(Ordering::Relaxed),
+            counting_in: self.counting_in.load(Ordering::Relaxed),
+            count_in_seconds: self.count_in_left.load(Ordering::Relaxed) as f64 / sr,
+            record_start_seconds: self.rec_start_frame.load(Ordering::Relaxed) as f64 / sr,
         }
+    }
+
+    /// The playhead, in frames.
+    pub(crate) fn frame(&self) -> u64 {
+        self.position.load(Ordering::Relaxed)
+    }
+
+    /// `(start frame, start input frame, stop frame)` of the last take.
+    pub(crate) fn marks(&self) -> (u64, u64, u64) {
+        (
+            self.rec_start_frame.load(Ordering::Relaxed),
+            self.rec_start_input.load(Ordering::Relaxed),
+            self.rec_stop_frame.load(Ordering::Relaxed),
+        )
     }
 }
 
@@ -58,6 +121,92 @@ pub struct TransportState {
     pub seconds: f64,
     pub peak_l: f32,
     pub peak_r: f32,
+    pub recording: bool,
+    pub counting_in: bool,
+    /// Count-in time left.
+    pub count_in_seconds: f64,
+    /// Where the current take started (meaningful while `recording`).
+    pub record_start_seconds: f64,
+}
+
+/// Synthesised click sounds and the one currently ringing.
+struct Metronome {
+    enabled: bool,
+    gain: f32,
+    accent: Vec<f32>,
+    normal: Vec<f32>,
+    /// (is accent, next sample index) of the click being played.
+    ringing: Option<(bool, usize)>,
+}
+
+impl Metronome {
+    fn new(sample_rate: u32) -> Self {
+        let click = |freq: f64| -> Vec<f32> {
+            let sr = f64::from(sample_rate.max(1));
+            let len = (sr * 0.03) as usize;
+            let attack = (sr * 0.001).max(1.0);
+            (0..len)
+                .map(|i| {
+                    let t = i as f64 / sr;
+                    let env = (i as f64 / attack).min(1.0) * (-t * 160.0).exp();
+                    (env * (std::f64::consts::TAU * freq * t).sin()) as f32
+                })
+                .collect()
+        };
+        Self {
+            enabled: false,
+            gain: 0.5,
+            accent: click(1760.0),
+            normal: click(1320.0),
+            ringing: None,
+        }
+    }
+
+    /// Adds clicks for beats of `grid` falling in `[from, from + frames)`
+    /// to `out`, continuing a click that rang over from the last block.
+    fn render(&mut self, out: &mut [f32], channels: usize, grid: &[ClickSegment], from: u64) {
+        let frames = out.len() / channels;
+        let mut cursor = 0;
+        let mut beats = [(0usize, false); 8];
+        let mut n = 0;
+        for_each_beat(grid, from, from + frames as u64, |f, down| {
+            if n < beats.len() {
+                beats[n] = ((f - from) as usize, down);
+                n += 1;
+            }
+        });
+        for &(at, down) in &beats[..n] {
+            self.ring(out, channels, cursor, at);
+            self.ringing = Some((down, 0));
+            cursor = at;
+        }
+        self.ring(out, channels, cursor, frames);
+    }
+
+    /// Plays the ringing click into frames `[from, to)` of `out`.
+    fn ring(&mut self, out: &mut [f32], channels: usize, from: usize, to: usize) {
+        let Some((accent, mut pos)) = self.ringing else {
+            return;
+        };
+        let sound = if accent { &self.accent } else { &self.normal };
+        for i in from..to {
+            let Some(&s) = sound.get(pos) else {
+                self.ringing = None;
+                return;
+            };
+            for o in &mut out[i * channels..(i + 1) * channels] {
+                *o += s * self.gain;
+            }
+            pos += 1;
+        }
+        self.ringing = Some((accent, pos));
+    }
+}
+
+struct CountInState {
+    grid: [ClickSegment; 1],
+    elapsed: u64,
+    left: u64,
 }
 
 pub struct Renderer {
@@ -66,8 +215,12 @@ pub struct Renderer {
     garbage: Producer<Box<Arrangement>>,
     arrangement: Box<Arrangement>,
     shared: Arc<Shared>,
+    input: Arc<InputShared>,
     position: u64,
     playing: bool,
+    recording: bool,
+    count_in: Option<CountInState>,
+    metronome: Metronome,
     scratch_l: Vec<f32>,
     scratch_r: Vec<f32>,
 }
@@ -77,6 +230,7 @@ impl Renderer {
         commands: Consumer<Command>,
         garbage: Producer<Box<Arrangement>>,
         shared: Arc<Shared>,
+        input: Arc<InputShared>,
         sample_rate: u32,
     ) -> Self {
         Self {
@@ -87,19 +241,41 @@ impl Renderer {
                 ..Default::default()
             }),
             shared,
+            input,
             position: 0,
             playing: false,
+            recording: false,
+            count_in: None,
+            metronome: Metronome::new(sample_rate),
             scratch_l: vec![0.0; MAX_BLOCK],
             scratch_r: vec![0.0; MAX_BLOCK],
         }
     }
 
-    fn drain_commands(&mut self) {
+    /// Called by the output stream with the latency the device reports.
+    pub fn report_output_latency(&self, frames: u32) {
+        self.shared.output_latency.store(frames, Ordering::Relaxed);
+    }
+
+    fn drain_commands(&mut self, input_now: u64) {
         while let Ok(cmd) = self.commands.pop() {
             match cmd {
-                Command::Play => self.playing = true,
-                Command::Pause => self.playing = false,
-                Command::Seek(frame) => self.position = frame,
+                Command::Play => {
+                    if self.count_in.is_none() {
+                        self.playing = true;
+                    }
+                }
+                Command::Pause => {
+                    self.stop_recording();
+                    self.count_in = None;
+                    self.playing = false;
+                }
+                Command::Seek(frame) => {
+                    // Moving the playhead mid-take would scramble the take.
+                    if !self.recording {
+                        self.position = frame;
+                    }
+                }
                 Command::SetArrangement(next) => {
                     let old = std::mem::replace(&mut self.arrangement, next);
                     // The garbage queue is as deep as the command queue, so this
@@ -107,44 +283,126 @@ impl Renderer {
                     // here then is a last resort, not the normal path.
                     let _ = self.garbage.push(old);
                 }
+                Command::Record(_) if self.recording || self.count_in.is_some() => {}
+                Command::Record(count_in) => match count_in {
+                    Some(ci) if !self.playing && ci.frames > 0 => {
+                        self.count_in = Some(CountInState {
+                            grid: [ClickSegment {
+                                start_frame: 0.0,
+                                frames_per_beat: ci.frames_per_beat,
+                                beats_per_bar: ci.beats_per_bar,
+                            }],
+                            elapsed: 0,
+                            left: ci.frames,
+                        });
+                        self.metronome.ringing = None;
+                    }
+                    _ => {
+                        self.playing = true;
+                        self.start_recording(input_now);
+                    }
+                },
+                Command::StopRecording => self.stop_recording(),
+                Command::SetMetronome { enabled, gain } => {
+                    self.metronome.enabled = enabled;
+                    self.metronome.gain = gain;
+                }
             }
+            self.shared.processed.fetch_add(1, Ordering::Release);
         }
-        self.shared.playing.store(self.playing, Ordering::Relaxed);
+    }
+
+    /// Marks the take's start at the current position. `input_frame` is the
+    /// input frame count matching the start of the block about to render.
+    fn start_recording(&mut self, input_frame: u64) {
+        self.recording = true;
+        let s = &self.shared;
+        s.rec_start_frame.store(self.position, Ordering::Relaxed);
+        s.rec_start_input.store(input_frame, Ordering::Relaxed);
+        s.rec_started.fetch_add(1, Ordering::Release);
+        s.recording.store(true, Ordering::Relaxed);
+    }
+
+    fn stop_recording(&mut self) {
+        if !self.recording {
+            return;
+        }
+        self.recording = false;
+        let s = &self.shared;
+        s.rec_stop_frame.store(self.position, Ordering::Relaxed);
+        s.rec_stopped.fetch_add(1, Ordering::Release);
+        s.recording.store(false, Ordering::Relaxed);
     }
 
     /// Fills `out` (interleaved, `channels` wide) with the next block.
     ///
     /// Real-time safe: no allocation, locking or I/O.
     pub fn process(&mut self, out: &mut [f32], channels: usize) {
-        self.drain_commands();
+        // Input frames that have arrived by the start of this callback.
+        let input_now = self.input.captured_frames.load(Ordering::Acquire);
+        self.drain_commands(input_now);
         out.fill(0.0);
         if channels == 0 {
-            return;
-        }
-        if !self.playing {
-            self.shared.position.store(self.position, Ordering::Relaxed);
+            self.publish(0.0, 0.0);
             return;
         }
 
+        let total = out.len() / channels;
+        let mut done = 0;
         let mut peak_l = 0.0f32;
         let mut peak_r = 0.0f32;
-        for chunk in out.chunks_mut(MAX_BLOCK * channels) {
-            let frames = chunk.len() / channels;
+        while done < total {
+            let frames = (total - done).min(MAX_BLOCK);
+            let chunk = &mut out[done * channels..(done + frames) * channels];
+
+            if let Some(ci) = self.count_in.as_mut() {
+                // Clicks only; the transport waits.
+                let n = frames.min(ci.left as usize);
+                self.metronome
+                    .render(&mut chunk[..n * channels], channels, &ci.grid, ci.elapsed);
+                ci.elapsed += n as u64;
+                ci.left -= n as u64;
+                done += n;
+                if ci.left == 0 {
+                    self.count_in = None;
+                    self.playing = true;
+                    // Frames into this callback count as input already
+                    // arrived: they play out that much later.
+                    self.start_recording(input_now + done as u64);
+                }
+                continue;
+            }
+            if !self.playing {
+                break;
+            }
+
             self.render_block(chunk, channels, frames);
+            if self.metronome.enabled {
+                self.metronome
+                    .render(chunk, channels, &self.arrangement.clicks, self.position);
+            }
             for frame in chunk.chunks_exact(channels) {
                 peak_l = peak_l.max(frame[0].abs());
                 peak_r = peak_r.max(frame[channels.min(2) - 1].abs());
             }
             self.position += frames as u64;
+            done += frames;
         }
+        self.publish(peak_l, peak_r);
+    }
 
-        self.shared.position.store(self.position, Ordering::Relaxed);
-        self.shared
-            .peak_l
-            .fetch_max(peak_l.to_bits(), Ordering::Relaxed);
-        self.shared
-            .peak_r
-            .fetch_max(peak_r.to_bits(), Ordering::Relaxed);
+    fn publish(&self, peak_l: f32, peak_r: f32) {
+        let s = &self.shared;
+        s.position.store(self.position, Ordering::Relaxed);
+        s.playing.store(self.playing, Ordering::Relaxed);
+        s.counting_in
+            .store(self.count_in.is_some(), Ordering::Relaxed);
+        s.count_in_left.store(
+            self.count_in.as_ref().map_or(0, |c| c.left),
+            Ordering::Relaxed,
+        );
+        s.peak_l.fetch_max(peak_l.to_bits(), Ordering::Relaxed);
+        s.peak_r.fetch_max(peak_r.to_bits(), Ordering::Relaxed);
     }
 
     fn render_block(&mut self, out: &mut [f32], channels: usize, frames: usize) {
@@ -220,8 +478,27 @@ fn mix_clip(clip: &RtClip, block_start: u64, left: &mut [f32], right: &mut [f32]
 
 #[cfg(test)]
 mod tests {
+    use super::CountIn;
     use crate::arrangement::tests::{project_with_clip, ramp_assets};
     use crate::Engine;
+
+    /// Runs `f` while a thread drives the renderer, the way a device would.
+    fn with_audio_thread<T>(r: &mut crate::Renderer, f: impl FnOnce() -> T) -> T {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut out = vec![0.0; 50];
+                while !stop.load(Ordering::Relaxed) {
+                    r.process(&mut out, 1);
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            });
+            let result = f();
+            stop.store(true, Ordering::Relaxed);
+            result
+        })
+    }
 
     fn engine_with(project: &daw_model::Project) -> (Engine, crate::Renderer) {
         let (mut engine, renderer) = Engine::new(1000);
@@ -310,5 +587,107 @@ mod tests {
         assert_eq!(out[500], 500.0);
         assert_eq!(out[1500], 0.0);
         assert_eq!(engine.transport().frame, frames as u64);
+    }
+
+    #[test]
+    fn metronome_clicks_on_beats_only_when_enabled() {
+        // Empty project at 120 BPM, 1 kHz: a beat every 500 frames.
+        let (mut engine, mut r) = Engine::new(1000);
+        engine.set_project(&daw_model::Project::new("m")).unwrap();
+        engine.play().unwrap();
+        let mut out = vec![0.0; 1000];
+        r.process(&mut out, 1);
+        assert!(out.iter().all(|&s| s == 0.0), "metronome is off by default");
+
+        engine.set_metronome(true, 1.0).unwrap();
+        r.process(&mut out, 1); // frames 1000..2000: beats at 1000 and 1500
+        assert!(out[1..30].iter().any(|s| s.abs() > 0.1));
+        assert!(out[40..500].iter().all(|&s| s == 0.0));
+        assert!(out[501..530].iter().any(|s| s.abs() > 0.1));
+    }
+
+    #[test]
+    fn count_in_clicks_while_waiting_then_records_from_the_playhead() {
+        let (mut engine, mut r) = engine_with(&project_with_clip(0, 1920, 0));
+        engine.seek_frames(100).unwrap();
+        engine
+            .input()
+            .captured_frames
+            .store(5_000, std::sync::atomic::Ordering::Relaxed);
+        let count_in = CountIn {
+            frames: 1000,
+            frames_per_beat: 250.0,
+            beats_per_bar: 4,
+        };
+        let before = engine.record(Some(count_in)).unwrap();
+
+        let mut out = vec![0.0; 600];
+        r.process(&mut out, 1);
+        let t = engine.transport();
+        assert!(t.counting_in && !t.playing && !t.recording);
+        assert_eq!(t.frame, 100, "the playhead waits during the count-in");
+        assert!((t.count_in_seconds - 0.4).abs() < 1e-9);
+        assert!(
+            out[251..280].iter().any(|s| s.abs() > 0.05),
+            "beat 2 clicks"
+        );
+        assert_eq!(out[100], 0.0, "no clip audio during the count-in");
+
+        // The count-in ends 400 frames into this callback.
+        r.process(&mut out, 1);
+        let t = engine.transport();
+        assert!(t.playing && t.recording && !t.counting_in);
+        assert_eq!(t.frame, 300);
+        assert_eq!(out[400 + 50], 150.0, "clip plays from frame 100 on");
+
+        let marks = with_audio_thread(&mut r, || engine.finish_recording(before, true))
+            .unwrap()
+            .unwrap();
+        assert_eq!((marks.start_frame, marks.start_input_frame), (100, 5_400));
+        assert!(marks.stop_frame >= 300);
+        assert!(!engine.transport().playing);
+    }
+
+    #[test]
+    fn stopping_during_the_count_in_records_nothing() {
+        let (mut engine, mut r) = engine_with(&project_with_clip(0, 960, 0));
+        let count_in = CountIn {
+            frames: 1000,
+            frames_per_beat: 250.0,
+            beats_per_bar: 4,
+        };
+        let before = engine.record(Some(count_in)).unwrap();
+        let mut out = vec![0.0; 100];
+        r.process(&mut out, 1);
+        let marks = with_audio_thread(&mut r, || engine.finish_recording(before, true));
+        assert_eq!(marks.unwrap(), None);
+        assert!(!engine.transport().counting_in);
+    }
+
+    #[test]
+    fn punch_in_while_playing_and_seek_is_ignored_mid_take() {
+        let (mut engine, mut r) = engine_with(&project_with_clip(0, 960, 0));
+        engine.play().unwrap();
+        let mut out = vec![0.0; 50];
+        r.process(&mut out, 1);
+        let before = engine.record(engine.count_in(1)).unwrap();
+        engine.seek_frames(0).unwrap();
+        r.process(&mut out, 1);
+        assert!(
+            engine.transport().recording,
+            "no count-in when already playing"
+        );
+        assert_eq!(
+            engine.transport().frame,
+            100,
+            "seek ignored while recording"
+        );
+
+        let marks = with_audio_thread(&mut r, || engine.finish_recording(before, false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(marks.start_frame, 50);
+        assert!(marks.stop_frame >= 100);
+        assert!(engine.transport().playing, "punching out keeps playing");
     }
 }

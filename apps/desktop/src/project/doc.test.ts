@@ -3,6 +3,7 @@ import * as Y from "yjs";
 import {
   addAsset,
   addClip,
+  addTakes,
   addTrack,
   createProjectDoc,
   createUndoManager,
@@ -13,6 +14,7 @@ import {
   duplicateClip,
   moveClip,
   removeTrack,
+  setAssetPeaksKey,
   setTempo,
   splitClip,
   updateTrack,
@@ -157,5 +159,51 @@ describe("project doc", () => {
     const json = docToJSON(joined);
     expect(json.meta.name).toBe("Theirs");
     expect(json.tempoMap).toEqual([{ tick: 0, bpm: 90, timeSig: [4, 4] }]);
+  });
+});
+
+describe("recording", () => {
+  it("adds every take of a recording in one undo step", () => {
+    const doc = createProjectDoc();
+    const vocals = addTrack(doc, { name: "Vocals" });
+    const gone = addTrack(doc, { name: "Guitar" });
+    removeTrack(doc, gone);
+    const undo = createUndoManager(doc);
+    const takeAsset = (sha256: string): Asset => ({ ...asset, sha256, name: `${sha256}.flac` });
+
+    const ids = addTakes(doc, [
+      { trackId: vocals, asset: takeAsset("v1"), startTick: 1921, lengthTicks: 3000 },
+      // Deleted mid-take by a collaborator: the take gets a new track.
+      { trackId: gone, asset: takeAsset("g1"), startTick: 1921, lengthTicks: 3000 },
+    ]);
+    const json = docToJSON(doc);
+    expect(ids[0]!.trackId).toBe(vocals);
+    expect(ids[1]!.trackId).not.toBe(gone);
+    expect(json.tracks[ids[1]!.trackId]!.name).toBe("g1");
+    expect(json.tracks[vocals]!.clips[ids[0]!.clipId]).toMatchObject({
+      startTick: 1921,
+      lengthTicks: 3000,
+      offsetTicks: 0,
+      source: { kind: "audio", assetId: "v1" },
+    });
+    expect(Object.keys(json.assets).sort()).toEqual(["g1", "v1"]);
+
+    undo.undo();
+    const after = docToJSON(doc);
+    expect(Object.keys(after.tracks)).toEqual([vocals]);
+    expect(after.tracks[vocals]!.clips).toEqual({});
+    expect(after.assets).toEqual({});
+  });
+
+  it("fills in a missing waveform key without an undo step, and never overwrites one", () => {
+    const doc = createProjectDoc();
+    addAsset(doc, asset);
+    const undo = createUndoManager(doc);
+    setAssetPeaksKey(doc, "abc", "peaks/111");
+    setAssetPeaksKey(doc, "abc", "peaks/222");
+    setAssetPeaksKey(doc, "missing", "peaks/333");
+    expect(docToJSON(doc).assets.abc!.peaksKey).toBe("peaks/111");
+    expect(docToJSON(doc).assets.missing).toBeUndefined();
+    expect(undo.canUndo()).toBe(false);
   });
 });

@@ -16,8 +16,16 @@ import {
   snap,
   tickToPx,
 } from "./geometry";
-import { TrackHeader } from "./TrackHeader";
+import { type ArmControl, TrackHeader } from "./TrackHeader";
 import { Waveform } from "./Waveform";
+
+/** A take being recorded on a track, by this person or someone else. */
+export interface LiveTake {
+  trackId: Id;
+  startTick: number;
+  endTick: number;
+  label: string;
+}
 
 export interface Selection {
   trackId: Id;
@@ -40,6 +48,11 @@ interface Props {
   onSelect(sel: Selection | null): void;
   onSeek(seconds: number): void;
   onAddTrack(): void;
+  /** This person's arm control for a track (absent outside the desktop app). */
+  armFor?(trackId: Id): ArmControl | undefined;
+  /** Other people who armed each track. */
+  armedBy?: Map<Id, { name: string; color: string; active: boolean }[]>;
+  liveTakes?: LiveTake[];
   /** Returns playhead seconds, interpolated; read every animation frame. */
   playheadSeconds(): number;
   following: boolean;
@@ -328,7 +341,13 @@ export function Timeline(props: Props) {
         >
           {tracks.map(([trackId, track]) => (
             <div className="track-row" key={trackId} style={{ height: TRACK_HEIGHT }}>
-              <TrackHeader doc={doc} trackId={trackId} track={track} />
+              <TrackHeader
+                doc={doc}
+                trackId={trackId}
+                track={track}
+                arm={props.armFor?.(trackId)}
+                armedBy={props.armedBy?.get(trackId)}
+              />
               <div
                 className={`lane${drag && drag.targetTrack === trackId && drag.mode === "move" ? " drop-target" : ""}`}
                 data-lane-track={trackId}
@@ -347,6 +366,20 @@ export function Timeline(props: Props) {
                 {drag && drag.targetTrack === trackId && drag.trackId !== trackId
                   ? renderClip(trackId, track, drag.clipId, drag.orig)
                   : null}
+                {props.liveTakes
+                  ?.filter((t) => t.trackId === trackId)
+                  .map((t, i) => (
+                    <div
+                      key={`live${i}`}
+                      className="live-take"
+                      style={{
+                        left: tickToPx(view, t.startTick),
+                        width: Math.max(2, tickToPx(view, t.endTick - t.startTick)),
+                      }}
+                    >
+                      <span>● {t.label}</span>
+                    </div>
+                  ))}
               </div>
             </div>
           ))}

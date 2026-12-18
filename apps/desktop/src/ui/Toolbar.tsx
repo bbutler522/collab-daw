@@ -28,6 +28,8 @@ interface Props {
   onFollow(on: boolean): void;
   /** Sharing controls and who else is here. */
   collab?: React.ReactNode;
+  /** Record button, metronome and input setup. */
+  record?: React.ReactNode;
 }
 
 /** Peak level as a 0..1 meter fill on a -60..0 dB scale. */
@@ -84,9 +86,9 @@ export function Toolbar(p: Props) {
           className={`play${p.transport.playing ? " playing" : ""}`}
           onClick={p.onPlayPause}
           title="Play / pause (Space)"
-          aria-label={p.transport.playing ? "Pause" : "Play"}
+          aria-label={p.transport.playing || p.transport.countingIn ? "Pause" : "Play"}
         >
-          {p.transport.playing ? "⏸" : "▶"}
+          {p.transport.playing || p.transport.countingIn ? "⏸" : "▶"}
         </button>
         <div className="clock">
           <div className="bars">{p.tempo.formatBarsBeats(tick)}</div>
@@ -111,6 +113,8 @@ export function Toolbar(p: Props) {
           <div style={{ width: `${meter.r * 100}%` }} />
         </div>
       </div>
+
+      {p.record}
 
       <div className="group">
         <button onClick={p.onUndo} disabled={!p.canUndo} title="Undo (Ctrl/Cmd+Z)">Undo</button>

@@ -1,7 +1,7 @@
 # Architecture notes
 
 The full design is in the Collab DAW architecture doc (shared separately).
-This file records how milestones 1 and 2 implement it and what is
+This file records how milestones 1 to 3 implement it and what is
 deliberately deferred.
 
 ## Native, not browser
@@ -22,7 +22,8 @@ tracks: Y.Map<id, Y.Map>   name, kind, color, order, volumeDb, pan, mute, solo,
                              startTick, lengthTicks, offsetTicks, gainDb,
                              source: { kind: "audio", assetId }
 assets: Y.Map<sha256, Asset>   name, sha256, durationSamples, sampleRate,
-                               channels, storageKey ("assets/<sha256>")
+                               channels, storageKey ("assets/<sha256>"),
+                               peaksKey? ("peaks/<sha256 of the peaks file>")
 ```
 
 - Maps keyed by stable client-generated ids, so concurrent edits to different
@@ -81,6 +82,54 @@ assets: Y.Map<sha256, Asset>   name, sha256, durationSamples, sampleRate,
   See `server/README.md` for configuration and what is still missing
   (accounts and roles, Postgres update log, per-project asset access).
 
+## Recording and media (milestone 3)
+
+```
+ input callback ──push──▶ ring (rtrb) ──drain──▶ recorder thread ──▶ take.raw
+   (cpal / test tone)       counts captured_frames        (keeps 1 s history)
+ output callback ─▶ Renderer: count-in, metronome, marks the take's start:
+                    (timeline frame S, captured_frames c) on the same block
+ stop ─▶ plan_take: latency + grid alignment ─▶ 24-bit FLAC ─▶ asset cache
+      ─▶ UI adds asset + clip (one undo step) ─▶ uploaded like any asset
+```
+
+- **Arming is per person.** Which tracks *my* input records onto is not
+  song data, so it lives in awareness (`recording: { armed, active,
+  startTick }`) rather than the document. Collaborators see who armed a
+  track and a live red region while they record. Two people recording at
+  once each make their own clips, so there is nothing to merge.
+- **Real-time safety.** The input callback only copies whole frames into a
+  ring and bumps atomics; the recorder thread does all file I/O. The
+  renderer reads the input frame counter once per callback.
+- **Latency compensation.** The renderer notes the timeline frame `S` and
+  the input frame count `c` on the block where recording starts. The input
+  frame that belongs at `S` is `c + output latency + input latency +
+  manual offset` (latencies from cpal's stream timestamps; the offset
+  covers converter delay drivers don't report). The take is then trimmed
+  to start exactly on its first whole tick. `crates/daw-engine/tests/
+  record_take.rs` records the metronome through a simulated loopback cable
+  with 1000 frames of latency and checks every click lands on its beat.
+- **Count-in and metronome** are engine features: the renderer synthesises
+  the clicks from the tempo map's beat grid, and during a count-in clicks
+  while the playhead waits.
+- **Input rate.** The input opens at the output's sample rate so recorded
+  frames and played frames are the same clock rate. Inputs that can't run
+  at that rate are refused with a clear message (resampling later).
+- **Files.** Takes are 24-bit FLAC (`flacenc`, pure Rust), rounded up to
+  whole FLAC blocks of silence because Symphonia rejects the short last
+  block; the clip's length decides what plays. Then they enter the asset
+  cache and travel exactly like imported audio.
+- **Peaks.** Waveforms are computed from the native-rate audio, so every
+  machine gets identical bytes, and stored as a compact file (two bytes per
+  256 frames) in the same content-addressed storage as audio, named by
+  their own hash. The asset's `peaksKey` points at it. Clients upload peaks
+  before audio and fetch them before audio, so a new take draws for
+  collaborators within a moment. Assets from milestone 2 get a `peaksKey`
+  from the first machine that has their audio (a background edit, not on
+  anyone's undo stack). No server change was needed.
+- **Test tone.** A built-in input that beeps twice a second, for trying
+  recording without hardware and for headless tests.
+
 ## Engine
 
 `crates/daw-model` mirrors the document's JSON shape in Rust.
@@ -117,7 +166,10 @@ effects and hosted VST3/CLAP plugins will implement.
 | Engine updates | JSON snapshot per edit, local or remote | `yrs` replica following the document |
 | Tempo | One tempo for the song (the engine already handles tempo maps) | Tempo changes in the UI |
 | Asset cache | Grows without limit | LRU with a size cap, open projects pinned |
-| Waveforms for collaborators | Computed after the audio downloads | Peaks uploaded first, so clips draw before the audio arrives |
+| Input monitoring | None (monitor through your interface) | Software monitoring through the track's inserts |
+| Input sample rate | Must match the output's | Resample input, or choose one device rate for both |
+| Loop and punch ranges | Punch in/out by hand while playing | Loop recording with takes, punch range |
+| Large takes | Raw take read back once to encode | Encode while recording |
 | Auth | One shared server token | Supabase accounts, project roles |
 | Server storage | One state file per project | Postgres update log with snapshots |
 | Shared transport | Everyone plays independently; others' playheads are shown | Optional follow mode |

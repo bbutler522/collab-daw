@@ -2,18 +2,34 @@ import { useEffect, useState } from "react";
 import type * as Y from "yjs";
 import { removeTrack, updateTrack } from "../project/doc";
 import type { Id, Track } from "../project/types";
+import { channelChoices } from "./RecordPanel";
+
+/** This person's arm state for the track, and how to change it. */
+export interface ArmControl {
+  /** Input channels it records, or null when not armed. */
+  channels: number[] | null;
+  /** Channels the open input has (0 when none is open). */
+  inputChannels: number;
+  /** True while a take is running, when arming can't change. */
+  locked: boolean;
+  onToggle(): void;
+  onChannels(channels: number[]): void;
+}
 
 interface Props {
   doc: Y.Doc;
   trackId: Id;
   track: Track;
+  arm?: ArmControl;
+  /** Other people who armed this track, and whether they're recording. */
+  armedBy?: { name: string; color: string; active: boolean }[];
 }
 
 const formatDb = (db: number) => (db <= -60 ? "-∞" : `${db > 0 ? "+" : ""}${db.toFixed(1)}`);
 const formatPan = (pan: number) =>
   Math.abs(pan) < 0.005 ? "C" : `${Math.round(Math.abs(pan) * 100)}${pan < 0 ? "L" : "R"}`;
 
-export function TrackHeader({ doc, trackId, track }: Props) {
+export function TrackHeader({ doc, trackId, track, arm, armedBy = [] }: Props) {
   const [name, setName] = useState(track.name);
   useEffect(() => setName(track.name), [track.name]);
   const commitName = () => {
@@ -41,6 +57,17 @@ export function TrackHeader({ doc, trackId, track }: Props) {
             }}
             aria-label="Track name"
           />
+          {arm && (
+            <button
+              className={`toggle arm${arm.channels ? " on" : ""}`}
+              onClick={arm.onToggle}
+              disabled={arm.locked}
+              title={arm.channels ? "Disarm" : "Arm for recording"}
+              aria-pressed={!!arm.channels}
+            >
+              R
+            </button>
+          )}
           <button
             className={`toggle mute${track.mute ? " on" : ""}`}
             onClick={() => updateTrack(doc, trackId, { mute: !track.mute })}
@@ -64,6 +91,37 @@ export function TrackHeader({ doc, trackId, track }: Props) {
             ✕
           </button>
         </div>
+        {(arm?.channels || armedBy.length > 0) && (
+          <div className="arm-row">
+            {arm?.channels && (
+              <select
+                className="arm-input"
+                value={arm.channels.join(",")}
+                disabled={arm.locked}
+                onChange={(e) => arm.onChannels(e.target.value.split(",").map(Number))}
+                aria-label="Input channels"
+                title="Input channels this track records"
+              >
+                {channelChoices(Math.max(arm.inputChannels, ...arm.channels.map((c) => c + 1))).map((c) => (
+                  <option key={c.label} value={c.channels.join(",")}>
+                    {c.label}
+                  </option>
+                ))}
+              </select>
+            )}
+            {armedBy.map((p) => (
+              <span
+                key={p.name + p.color}
+                className={`armed-by${p.active ? " active" : ""}`}
+                style={{ ["--peer-color" as string]: p.color }}
+                title={`${p.name} ${p.active ? "is recording" : "armed this track"}`}
+              >
+                {p.active ? "● " : ""}
+                {p.name}
+              </span>
+            ))}
+          </div>
+        )}
         <label className="slider-row" title="Volume (double-click to reset)">
           <span>Vol</span>
           <input
