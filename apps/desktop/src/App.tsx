@@ -1,8 +1,11 @@
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { useCallback, useEffect, useRef, useState } from "react";
-import type * as Y from "yjs";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import * as Y from "yjs";
+import { PRESENCE_COLORS, randomPresenceColor, usePeers } from "./collab/presence";
+import { CollabSession, newProjectId, parseJoinCode } from "./collab/session";
+import { useAssetSync } from "./collab/useAssetSync";
 import { type AudioInfo, type LoadedAudio, engine } from "./engine/bridge";
 import { useSmoothPlayhead, useTransport } from "./engine/useTransport";
 import {
@@ -14,6 +17,7 @@ import {
   docFromJSON,
   docToJSON,
   duplicateClip,
+  initProjectDoc,
   removeClip,
   setProjectName,
   setTempo,
@@ -22,6 +26,7 @@ import {
 import { useProjectDoc } from "./project/useProject";
 import type { Id, Peaks, ProjectJSON } from "./project/types";
 import { assetSeconds } from "./project/types";
+import { type CollabSettings, CollabPanel } from "./ui/CollabPanel";
 import { type Selection, Timeline } from "./ui/Timeline";
 import { Toolbar } from "./ui/Toolbar";
 import {
@@ -41,6 +46,25 @@ interface SavedFile {
   project: ProjectJSON;
 }
 
+const SETTINGS_KEY = "collab-daw:collab-settings";
+
+function loadSettings(): CollabSettings {
+  const defaults: CollabSettings = {
+    serverUrl: "ws://localhost:1234",
+    token: "",
+    userName: "Me",
+    color: randomPresenceColor(),
+  };
+  try {
+    return { ...defaults, ...JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? "{}") };
+  } catch {
+    return defaults;
+  }
+}
+
+/** How often a playing transport's position is shared with collaborators. */
+const PLAYHEAD_SHARE_MS = 250;
+
 const baseName = (path: string) => path.split(/[\\/]/).pop() ?? path;
 const stripExt = (name: string) => name.replace(/\.[^.]+$/, "");
 
@@ -55,11 +79,39 @@ export default function App() {
   const [following, setFollowing] = useState(true);
   const [selection, setSelection] = useState<Selection | null>(null);
   const [peaks, setPeaks] = useState<Map<Id, Peaks>>(new Map());
-  const [missing, setMissing] = useState<Set<Id>>(new Set());
+  const [legacyPaths, setLegacyPaths] = useState<Map<Id, string>>(new Map());
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [filePath, setFilePath] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
+
+  // ------------------------------------------------------- collaboration
+
+  const [collabSettings, setCollabSettings] = useState(loadSettings);
+  useEffect(() => localStorage.setItem(SETTINGS_KEY, JSON.stringify(collabSettings)), [collabSettings]);
+  const [session, setSession] = useState<CollabSession | null>(null);
+  const sessionStatus = useSyncExternalStore(
+    useCallback((cb: () => void) => session?.subscribe(cb) ?? (() => {}), [session]),
+    () => session?.status ?? null,
+  );
+  const peers = usePeers(session?.awareness ?? null);
+  const me = useMemo(
+    () => ({ name: collabSettings.userName.trim() || "Me", color: collabSettings.color }),
+    [collabSettings.userName, collabSettings.color],
+  );
+  useEffect(() => () => session?.destroy(), [session]);
+  useEffect(() => session?.setPresence({ user: me }), [session, me]);
+
+  // Two people with the same color are hard to tell apart. If someone who
+  // joined before us has ours, take a color nobody here is using.
+  useEffect(() => {
+    if (!session) return;
+    const clash = peers.some((p) => p.user.color === me.color && p.clientId < session.awareness.clientID);
+    if (!clash) return;
+    const taken = new Set(peers.map((p) => p.user.color));
+    const free = PRESENCE_COLORS.find((c) => !taken.has(c));
+    if (free) setCollabSettings((s) => ({ ...s, color: free }));
+  }, [session, peers, me.color]);
 
   const view: View = { pxPerQuarter, ticksPerQuarter: project.meta.ticksPerQuarter };
 
@@ -88,13 +140,58 @@ export default function App() {
 
   const rememberAudio = useCallback((loaded: LoadedAudio) => {
     setPeaks((prev) => new Map(prev).set(loaded.asset.sha256, loaded.peaks));
-    setMissing((prev) => {
-      if (!prev.has(loaded.asset.sha256)) return prev;
-      const next = new Set(prev);
-      next.delete(loaded.asset.sha256);
-      return next;
-    });
   }, []);
+
+  const assetServer = useMemo(
+    () => (session ? session.assetServer : null),
+    [session],
+  );
+  const assetSync = useAssetSync({
+    assets: project.assets,
+    server: assetServer,
+    legacyPaths,
+    onLoaded: rememberAudio,
+    onError: flash,
+  });
+  const missingCount = [...assetSync.status.values()].filter((s) => s === "missing").length;
+  const waitingCount = [...assetSync.status.values()].filter(
+    (s) => s === "waiting" || s === "downloading",
+  ).length;
+
+  // ------------------------------------------------------------ presence
+
+  useEffect(() => session?.setPresence({ selection }), [session, selection]);
+
+  // Pointer position, at most once per frame.
+  const pendingCursor = useRef<{ tick: number; trackId: Id | null } | null | undefined>(undefined);
+  const shareCursor = useCallback(
+    (cursor: { tick: number; trackId: Id | null } | null) => {
+      if (!session) return;
+      const scheduled = pendingCursor.current !== undefined;
+      pendingCursor.current = cursor;
+      if (scheduled) return;
+      requestAnimationFrame(() => {
+        session.setPresence({ cursor: pendingCursor.current ?? null });
+        pendingCursor.current = undefined;
+      });
+    },
+    [session],
+  );
+
+  // Playhead: immediately on play, pause or seek; a few times a second while
+  // playing (the others extrapolate in between).
+  const lastShared = useRef({ at: 0, playing: false, tick: -1 });
+  useEffect(() => {
+    if (!session) return;
+    const tick = Math.round(tempo.secondsToTick(transport.seconds));
+    const last = lastShared.current;
+    const now = performance.now();
+    const changed = transport.playing !== last.playing;
+    const due = transport.playing ? now - last.at >= PLAYHEAD_SHARE_MS : tick !== last.tick;
+    if (!changed && !due) return;
+    lastShared.current = { at: now, playing: transport.playing, tick };
+    session.setPresence({ playhead: { tick, playing: transport.playing } });
+  }, [session, transport, tempo]);
 
   // ------------------------------------------------------------ transport
 
@@ -125,8 +222,9 @@ export default function App() {
       for (const [i, path] of files.entries()) {
         setBusy(`Importing ${baseName(path)} (${i + 1}/${files.length})`);
         try {
-          const loaded = await engine.loadAudio(path);
+          const loaded = await engine.importAudio(path);
           rememberAudio(loaded);
+          assetSync.markReady(loaded.asset.sha256);
           addAsset(doc, loaded.asset);
           const trackId =
             target?.trackId ?? addTrack(doc, { name: stripExt(loaded.asset.name) });
@@ -152,7 +250,7 @@ export default function App() {
         flash(`Skipped ${paths.length - files.length} unsupported file(s).`);
       }
     },
-    [doc, tempo, transport.seconds, snapEnabled, view, flash, rememberAudio],
+    [doc, tempo, transport.seconds, snapEnabled, view, flash, rememberAudio, assetSync],
   );
 
   const importViaDialog = useCallback(async () => {
@@ -194,62 +292,90 @@ export default function App() {
 
   // ----------------------------------------------------------- open / save
 
-  const loadProjectAudio = useCallback(
-    async (json: ProjectJSON) => {
-      const assets = Object.values(json.assets);
-      const lost = new Set<Id>();
-      for (const [i, asset] of assets.entries()) {
-        setBusy(`Loading audio ${i + 1}/${assets.length}`);
-        try {
-          const loaded = await engine.loadAudio(asset.storageKey);
-          if (loaded.asset.sha256 !== asset.sha256) {
-            lost.add(asset.sha256);
-            flash(`${asset.name} has changed on disk since it was imported.`);
-          } else {
-            rememberAudio(loaded);
-          }
-        } catch {
-          lost.add(asset.sha256);
-        }
-      }
-      setBusy(null);
-      setMissing(lost);
-      if (lost.size > 0) flash(`${lost.size} audio file(s) could not be found.`);
+  /** Asks before throwing away work; leaves a shared project if in one. */
+  const confirmLeave = useCallback(() => {
+    if (session) {
+      if (!window.confirm("Leave the shared project? It stays on the server.")) return false;
+      setSession(null);
+      return true;
+    }
+    return !dirty || window.confirm("Discard unsaved changes?");
+  }, [session, dirty]);
+
+  const switchDoc = useCallback(
+    (next: Y.Doc, paths: Map<Id, string> = new Map()) => {
+      void engine.pause();
+      seek(0);
+      replaceDoc(next);
+      setLegacyPaths(paths);
+      setSelection(null);
+      setDirty(false);
     },
-    [flash, rememberAudio],
+    [replaceDoc, seek],
   );
 
   const newProject = useCallback(() => {
-    if (dirty && !window.confirm("Discard unsaved changes?")) return;
-    void engine.pause();
-    seek(0);
-    replaceDoc(createProjectDoc());
-    setPeaks(new Map());
-    setMissing(new Set());
-    setSelection(null);
+    if (!confirmLeave()) return;
+    switchDoc(createProjectDoc());
     setFilePath(null);
-    setDirty(false);
-  }, [dirty, replaceDoc, seek]);
+  }, [confirmLeave, switchDoc]);
+
+  /** Puts the open project on the server under a new id and starts sharing it. */
+  const shareProject = useCallback(() => {
+    if (session) return;
+    setSession(
+      new CollabSession(doc, {
+        serverUrl: collabSettings.serverUrl,
+        project: newProjectId(),
+        token: collabSettings.token,
+        user: me,
+      }),
+    );
+  }, [session, doc, collabSettings, me]);
+
+  /**
+   * Joins a shared project. Starts from an empty document so the server's
+   * copy arrives without our defaults merging into it.
+   */
+  const joinProject = useCallback(
+    (code: string) => {
+      const parsed = parseJoinCode(code);
+      if (!parsed || !confirmLeave()) return;
+      const next = new Y.Doc();
+      switchDoc(next);
+      setFilePath(null);
+      const s = new CollabSession(next, {
+        serverUrl: parsed.serverUrl,
+        project: parsed.project,
+        token: collabSettings.token,
+        user: me,
+      });
+      void s.whenLoaded().then(() => initProjectDoc(next));
+      setSession(s);
+    },
+    [confirmLeave, switchDoc, collabSettings.token, me],
+  );
+
+  const leaveProject = useCallback(() => {
+    // The document stays open as a local copy that can be saved.
+    setSession(null);
+    flash("Left the shared project. This is now a local copy.");
+  }, [flash]);
 
   const openProject = useCallback(async () => {
-    if (dirty && !window.confirm("Discard unsaved changes?")) return;
+    if (!confirmLeave()) return;
     const path = await openDialog({ filters: [{ name: "Collab DAW project", extensions: ["cdaw"] }] });
     if (typeof path !== "string") return;
     try {
       const file = JSON.parse(await engine.readProjectFile(path)) as SavedFile;
       if (file.format !== PROJECT_FILE_FORMAT) throw new Error("not a Collab DAW project");
-      void engine.pause();
-      seek(0);
-      replaceDoc(docFromJSON(file.project));
-      setPeaks(new Map());
-      setSelection(null);
+      const loaded = docFromJSON(file.project);
+      switchDoc(loaded.doc, loaded.legacyPaths);
       setFilePath(path);
-      setDirty(false);
-      await loadProjectAudio(file.project);
     } catch (e) {
       flash(`Couldn't open project: ${e instanceof Error ? e.message : e}`);
     }
-  }, [dirty, replaceDoc, seek, loadProjectAudio, flash]);
+  }, [confirmLeave, switchDoc, flash]);
 
   const saveProject = useCallback(async () => {
     let path = filePath;
@@ -364,6 +490,19 @@ export default function App() {
         onZoom={setPxPerQuarter}
         following={following}
         onFollow={setFollowing}
+        collab={
+          <CollabPanel
+            settings={collabSettings}
+            onSettings={setCollabSettings}
+            code={session?.code ?? null}
+            status={sessionStatus}
+            peers={peers}
+            me={me}
+            onShare={shareProject}
+            onJoin={joinProject}
+            onLeave={leaveProject}
+          />
+        }
       />
       <Timeline
         doc={doc}
@@ -372,7 +511,9 @@ export default function App() {
         view={view}
         snapEnabled={snapEnabled}
         peaks={peaks}
-        missingAssets={missing}
+        assetStatus={assetSync.status}
+        peers={peers}
+        onCursor={shareCursor}
         selection={selection}
         onSelect={setSelection}
         onSeek={seek}
@@ -386,6 +527,8 @@ export default function App() {
           Space play · S split · ⌘/Ctrl+D duplicate · Del delete · Alt-drag to bypass snap
         </span>
         {busy && <span className="busy">{busy}</span>}
+        {waitingCount > 0 && <span className="busy">Fetching {waitingCount} audio file(s)…</span>}
+        {missingCount > 0 && <span className="warn">{missingCount} audio file(s) missing</span>}
         {message && <span className="message">{message}</span>}
       </footer>
     </div>

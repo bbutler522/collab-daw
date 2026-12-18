@@ -14,7 +14,10 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let state = AppState::start();
+            // Content-addressed audio cache: imported files are copied here
+            // and collaborators' files are downloaded here.
+            let cache_dir = app.path().app_local_data_dir()?.join("assets");
+            let state = AppState::start(daw_assets::AssetCache::new(cache_dir));
             app.manage(state);
 
             // Publish transport state ~30 times a second.
@@ -32,7 +35,10 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::audio_info,
-            commands::load_audio,
+            commands::import_audio,
+            commands::load_cached_audio,
+            commands::fetch_asset,
+            commands::upload_asset,
             commands::update_project,
             commands::play,
             commands::pause,

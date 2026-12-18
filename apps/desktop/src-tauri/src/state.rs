@@ -1,3 +1,4 @@
+use daw_assets::AssetCache;
 use daw_engine::null_output::{start_null_output, NullOutput};
 use daw_engine::{Engine, TransportState};
 use serde::Serialize;
@@ -21,13 +22,15 @@ pub struct AudioInfo {
 pub struct AppState {
     engine: Mutex<Engine>,
     pub info: AudioInfo,
+    /// Audio files on this machine, by SHA-256.
+    pub cache: AssetCache,
     _output: Output,
 }
 
 impl AppState {
     /// Opens the default audio device, falling back to a silent clock so the
     /// app still works on machines with no output.
-    pub fn start() -> Self {
+    pub fn start(cache: AssetCache) -> Self {
         match daw_engine::output::start_default_output() {
             Ok((engine, handle)) => Self {
                 info: AudioInfo {
@@ -36,6 +39,7 @@ impl AppState {
                     error: None,
                 },
                 engine: Mutex::new(engine),
+                cache,
                 _output: Output::Device(handle),
             },
             Err(e) => {
@@ -48,6 +52,7 @@ impl AppState {
                         error: Some(e.to_string()),
                     },
                     engine: Mutex::new(engine),
+                    cache,
                     _output: Output::Null(null),
                 }
             }

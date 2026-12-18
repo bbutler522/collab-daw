@@ -2,8 +2,8 @@
 //
 // The UI is the only writer. Every edit goes through one of the functions
 // below, inside a transaction, so that:
-//   * the same calls will work unchanged once the doc is synced to other
-//     people over y-websocket (milestone 2);
+//   * the same calls work whether the doc is local or synced to other
+//     people through the sync server (see ../collab);
 //   * Y.UndoManager can undo per user, because every local edit is tagged
 //     with LOCAL_ORIGIN;
 //   * the engine sees one consistent snapshot per edit.
@@ -73,6 +73,20 @@ function edit<T>(doc: Y.Doc, fn: () => T): T {
 
 export function createProjectDoc(name = "Untitled"): Y.Doc {
   const doc = new Y.Doc();
+  initProjectDoc(doc, name);
+  return doc;
+}
+
+/** True once the document has its initial content (locally or from the server). */
+export const isInitialized = (doc: Y.Doc) => meta(doc).has("schemaVersion");
+
+/**
+ * Fills an empty document with a new project's initial content. Joining a
+ * shared project starts from an empty doc and only calls this if the
+ * server had nothing either, so two copies of the defaults never merge.
+ */
+export function initProjectDoc(doc: Y.Doc, name = "Untitled") {
+  if (isInitialized(doc)) return;
   // Initial content is not an undoable user edit, so no LOCAL_ORIGIN.
   doc.transact(() => {
     meta(doc).set("name", name);
@@ -80,24 +94,56 @@ export function createProjectDoc(name = "Untitled"): Y.Doc {
     meta(doc).set("schemaVersion", SCHEMA_VERSION);
     tempoMap(doc).push([{ tick: 0, bpm: 120, timeSig: [4, 4] }]);
   });
-  return doc;
 }
+
+const DEFAULT_META = { name: "Untitled", ticksPerQuarter: TICKS_PER_QUARTER, schemaVersion: SCHEMA_VERSION };
+const DEFAULT_TEMPO: TempoPoint[] = [{ tick: 0, bpm: 120, timeSig: [4, 4] }];
+
+export const storageKeyFor = (sha256: string) => `assets/${sha256}`;
 
 /** Plain JSON snapshot; the shape crates/daw-model deserializes. */
 export function docToJSON(doc: Y.Doc): ProjectJSON {
+  // A joined document is empty until the server's copy arrives; show
+  // defaults rather than undefined fields meanwhile.
+  const tempo = tempoMap(doc).toJSON() as TempoPoint[];
   return {
-    meta: meta(doc).toJSON() as ProjectJSON["meta"],
-    tempoMap: tempoMap(doc).toJSON() as TempoPoint[],
+    meta: { ...DEFAULT_META, ...(meta(doc).toJSON() as Partial<ProjectJSON["meta"]>) },
+    tempoMap: tempo.length > 0 ? tempo : DEFAULT_TEMPO,
     tracks: tracks(doc).toJSON() as Record<Id, Track>,
     assets: assets(doc).toJSON() as Record<Id, Asset>,
   };
 }
 
-/** Builds a fresh document from a saved snapshot. */
-export function docFromJSON(json: ProjectJSON): Y.Doc {
-  if (json.meta?.schemaVersion !== SCHEMA_VERSION) {
-    throw new Error(`unsupported project version ${json.meta?.schemaVersion}`);
+export interface LoadedProject {
+  doc: Y.Doc;
+  /**
+   * Where a schema 1 project kept its audio on the machine that saved it,
+   * by asset id. Used once to copy those files into the asset cache.
+   */
+  legacyPaths: Map<Id, string>;
+}
+
+/** Upgrades a saved snapshot to the current schema. */
+export function migrateJSON(json: ProjectJSON): LoadedProject["legacyPaths"] {
+  const version = json.meta?.schemaVersion;
+  if (typeof version !== "number" || version < 1 || version > SCHEMA_VERSION) {
+    throw new Error(`unsupported project version ${version}`);
   }
+  const legacyPaths = new Map<Id, string>();
+  if (version < 2) {
+    for (const [id, a] of Object.entries(json.assets)) {
+      legacyPaths.set(id, a.storageKey);
+      json.assets[id] = { ...a, storageKey: storageKeyFor(a.sha256) };
+    }
+  }
+  json.meta = { ...json.meta, schemaVersion: SCHEMA_VERSION };
+  return legacyPaths;
+}
+
+/** Builds a fresh document from a saved snapshot, migrating old schemas. */
+export function docFromJSON(saved: ProjectJSON): LoadedProject {
+  const json: ProjectJSON = structuredClone(saved);
+  const legacyPaths = migrateJSON(json);
   const doc = new Y.Doc();
   doc.transact(() => {
     for (const [k, v] of Object.entries(json.meta)) meta(doc).set(k, v);
@@ -112,7 +158,7 @@ export function docFromJSON(json: ProjectJSON): Y.Doc {
       tracks(doc).set(id, tm);
     }
   });
-  return doc;
+  return { doc, legacyPaths };
 }
 
 export function createUndoManager(doc: Y.Doc): Y.UndoManager {
