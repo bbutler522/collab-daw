@@ -1,0 +1,31 @@
+[package]
+name = "daw-plugin-host"
+description = "The out-of-process plugin host: loads one CLAP or VST3 plugin and runs it for the app."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "collab-daw-plugin-host"
+path = "src/main.rs"
+
+[dependencies]
+daw-plugin-ipc.workspace = true
+serde_json.workspace = true
+clap-sys = "0.6"
+libloading = "0.8"
+rtrb = "0.4"
+raw-window-handle = "0.6"
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+# Built so its .clap file exists when the tests run (see daw-plugin-ipc::testing).
+daw-test-plugin = { path = "../daw-test-plugin" }

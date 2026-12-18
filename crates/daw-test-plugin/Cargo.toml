@@ -1,0 +1,13 @@
+[package]
+name = "daw-test-plugin"
+description = "A tiny CLAP plugin (a gain effect and a sine synth) that the plugin-hosting tests load."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+clap-sys = "0.6"
