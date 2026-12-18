@@ -3,9 +3,12 @@
 
 import { useEffect, useRef, useState } from "react";
 import type * as Y from "yjs";
+import type { PluginInfo } from "../engine/bridge";
+import type { PluginsApi } from "../engine/usePlugins";
 import {
   type ChainOwner,
   addInsert,
+  addPluginInsert,
   addSend,
   moveInsert,
   removeInsert,
@@ -14,22 +17,35 @@ import {
   setInsertBypass,
   setInsertParam,
   setInstrumentParam,
+  setInstrumentPlugin,
   setMasterVolume,
+  setPluginParams,
   setTrackOutput,
   updateSend,
   updateTrack,
 } from "../project/doc";
 import { DEVICES, EFFECT_KINDS, deviceSpec } from "../project/devices";
-import type { Id, Insert, ProjectJSON, Track } from "../project/types";
+import { findSlot, freezeHash, instrumentSlot, isFreezable, pluginKey, sortedInserts } from "../project/plugins";
+import type { Id, Insert, PluginRef, ProjectJSON, Track } from "../project/types";
+import { PLUGIN_KIND } from "../project/types";
 import { DeviceEditor } from "./DeviceEditor";
+import { PluginPanel, statusBadge } from "./PluginPanel";
 import { KIND_BADGES, formatDb, formatPan } from "./TrackHeader";
 
 /** What the device editor shows. */
 type Editing = { owner: ChainOwner; insertId: Id } | { instrument: Id };
 
+/** Freezing, from usePluginSync. */
+export interface FreezeApi {
+  rendering: Set<Id>;
+  freeze(trackId: Id): Promise<void>;
+}
+
 interface Props {
   doc: Y.Doc;
   project: ProjectJSON;
+  plugins: PluginsApi;
+  freezes: FreezeApi;
   /** Peak per track id and "master", from the engine. */
   meters: Record<string, number>;
   focusedTrack: Id | null;
@@ -73,8 +89,12 @@ function Fader({ value, onChange, label }: { value: number; onChange(db: number)
   );
 }
 
-const sortedInserts = (inserts: Record<Id, Insert> | undefined) =>
-  Object.entries(inserts ?? {}).sort(([a, x], [b, y]) => x.order - y.order || a.localeCompare(b));
+const toRef = (p: PluginInfo): PluginRef => ({ format: p.format, id: p.id, name: p.name, vendor: p.vendor });
+
+const byName = (a: PluginInfo, b: PluginInfo) => a.name.localeCompare(b.name) || a.vendor.localeCompare(b.vendor);
+
+const insertLabel = (ins: Insert) =>
+  ins.kind === PLUGIN_KIND ? (ins.plugin?.name ?? "Plugin") : (deviceSpec(ins.kind)?.label ?? `${ins.kind} (unavailable)`);
 
 function InsertList({
   doc,
@@ -82,14 +102,20 @@ function InsertList({
   inserts,
   editing,
   onEdit,
+  plugins,
+  frozen,
 }: {
   doc: Y.Doc;
   owner: ChainOwner;
   inserts: Record<Id, Insert> | undefined;
   editing: Editing | null;
   onEdit(e: Editing | null): void;
+  plugins: PluginsApi;
+  /** The track plays its frozen render here. */
+  frozen: boolean;
 }) {
   const list = sortedInserts(inserts);
+  const effects = plugins.list.plugins.filter((p) => !p.instrument).sort(byName);
   return (
     <div className="strip-section">
       <div className="strip-section-title">Effects</div>
@@ -101,16 +127,20 @@ function InsertList({
               className={`toggle power${ins.bypass ? "" : " on"}`}
               onClick={() => setInsertBypass(doc, owner, id, !ins.bypass)}
               title={ins.bypass ? "Turn on" : "Bypass"}
-              aria-label={`${ins.bypass ? "Enable" : "Bypass"} ${deviceSpec(ins.kind)?.label ?? ins.kind}`}
+              aria-label={`${ins.bypass ? "Enable" : "Bypass"} ${insertLabel(ins)}`}
             >
               ⏻
             </button>
             <button
               className="insert-name"
               onClick={() => onEdit(open ? null : { owner, insertId: id })}
-              title="Edit"
+              title={ins.plugin ? `${ins.plugin.name} by ${ins.plugin.vendor}` : "Edit"}
             >
-              {deviceSpec(ins.kind)?.label ?? `${ins.kind} (unavailable)`}
+              {insertLabel(ins)}
+              {ins.kind === PLUGIN_KIND && (() => {
+                const badge = statusBadge(plugins.status.get(id), frozen);
+                return badge ? <span className={`slot-badge ${badge}`}>{badge}</span> : null;
+              })()}
             </button>
             <span className="insert-actions">
               <button
@@ -150,18 +180,47 @@ function InsertList({
         className="add-insert"
         value=""
         onChange={(e) => {
-          if (!e.target.value) return;
-          const id = addInsert(doc, owner, e.target.value);
+          const v = e.target.value;
+          if (!v) return;
+          if (v === "rescan") {
+            void plugins.rescan(false);
+            return;
+          }
+          if (v.startsWith("plugin:")) {
+            const p = effects.find((x) => pluginKey(x) === v.slice("plugin:".length));
+            if (!p) return;
+            const id = addPluginInsert(doc, owner, toRef(p));
+            plugins.captureWhenReady(id);
+            onEdit({ owner, insertId: id });
+            return;
+          }
+          const id = addInsert(doc, owner, v.slice("builtin:".length));
           onEdit({ owner, insertId: id });
         }}
         aria-label="Add effect"
       >
         <option value="">+ Effect</option>
-        {EFFECT_KINDS.map((k) => (
-          <option key={k} value={k}>
-            {DEVICES.effects[k].label}
+        <optgroup label="Built-in">
+          {EFFECT_KINDS.map((k) => (
+            <option key={k} value={`builtin:${k}`}>
+              {DEVICES.effects[k].label}
+            </option>
+          ))}
+        </optgroup>
+        {effects.length > 0 && (
+          <optgroup label="Plugins">
+            {effects.map((p) => (
+              <option key={pluginKey(p)} value={`plugin:${pluginKey(p)}`}>
+                {p.name} ({p.vendor}, {p.format.toUpperCase()})
+              </option>
+            ))}
+          </optgroup>
+        )}
+        {plugins.list.hostFound && (
+          <option value="rescan" disabled={plugins.list.scanning}>
+            {plugins.list.scanning ? "Scanning for plugins…" : "Rescan plugins"}
           </option>
-        ))}
+        )}
       </select>
     </div>
   );
@@ -177,6 +236,7 @@ function Strip({
   onFocus,
   editing,
   onEdit,
+  plugins,
 }: {
   doc: Y.Doc;
   project: ProjectJSON;
@@ -187,7 +247,12 @@ function Strip({
   onFocus(): void;
   editing: Editing | null;
   onEdit(e: Editing | null): void;
+  plugins: PluginsApi;
 }) {
+  const frozen = plugins.frozen.has(id);
+  const instrumentPlugins = plugins.list.plugins.filter((p) => p.instrument).sort(byName);
+  const instrumentRef = track.instrument?.kind === PLUGIN_KIND ? track.instrument.plugin : undefined;
+  const instrumentBadge = instrumentRef ? statusBadge(plugins.status.get(instrumentSlot(id)), frozen) : null;
   const buses = routableBuses(project, id);
   const sends = Object.entries(track.sends ?? {});
   const busName = (busId: Id) => project.tracks[busId]?.name ?? "deleted bus";
@@ -202,16 +267,61 @@ function Strip({
       <div className="strip-name" title={track.name}>
         <span className="kind-badge">{KIND_BADGES[track.kind]}</span>
         {track.name}
+        {frozen && (
+          <span className="slot-badge frozen" title="A plugin on this track isn't available here; playing its frozen render">
+            ❄
+          </span>
+        )}
       </div>
       {track.kind === "instrument" && (
-        <button
-          className={`instrument-button${instrumentOpen ? " open" : ""}`}
-          onClick={() => onEdit(instrumentOpen ? null : { instrument: id })}
-        >
-          {deviceSpec(track.instrument?.kind ?? "synth")?.label ?? "Instrument"}
-        </button>
+        <>
+          <button
+            className={`instrument-button${instrumentOpen ? " open" : ""}`}
+            onClick={() => onEdit(instrumentOpen ? null : { instrument: id })}
+            title={instrumentRef ? `${instrumentRef.name} by ${instrumentRef.vendor}` : "Edit the instrument"}
+          >
+            {instrumentRef?.name ?? deviceSpec(track.instrument?.kind ?? "synth")?.label ?? "Instrument"}
+            {instrumentBadge && <span className={`slot-badge ${instrumentBadge}`}>{instrumentBadge}</span>}
+          </button>
+          <select
+            className="instrument-choice"
+            value={instrumentRef ? `plugin:${pluginKey(instrumentRef)}` : "builtin:synth"}
+            onChange={(e) => {
+              const v = e.target.value;
+              if (v === "builtin:synth") {
+                setInstrumentPlugin(doc, id, null);
+                return;
+              }
+              const p = instrumentPlugins.find((x) => `plugin:${pluginKey(x)}` === v);
+              if (!p) return;
+              setInstrumentPlugin(doc, id, toRef(p));
+              plugins.captureWhenReady(instrumentSlot(id));
+              onEdit({ instrument: id });
+            }}
+            aria-label={`${track.name} instrument`}
+            title="Choose the instrument"
+          >
+            <option value="builtin:synth">{DEVICES.instruments.synth?.label ?? "Synth"} (built-in)</option>
+            {instrumentRef && !instrumentPlugins.some((p) => pluginKey(p) === pluginKey(instrumentRef)) && (
+              <option value={`plugin:${pluginKey(instrumentRef)}`}>{instrumentRef.name} (not installed)</option>
+            )}
+            {instrumentPlugins.map((p) => (
+              <option key={pluginKey(p)} value={`plugin:${pluginKey(p)}`}>
+                {p.name} ({p.vendor}, {p.format.toUpperCase()})
+              </option>
+            ))}
+          </select>
+        </>
       )}
-      <InsertList doc={doc} owner={id} inserts={track.inserts} editing={editing} onEdit={onEdit} />
+      <InsertList
+        doc={doc}
+        owner={id}
+        inserts={track.inserts}
+        editing={editing}
+        onEdit={onEdit}
+        plugins={plugins}
+        frozen={frozen}
+      />
       <div className="strip-section">
         <div className="strip-section-title">Sends</div>
         {sends.map(([sid, s]) => (
@@ -311,7 +421,7 @@ function Strip({
   );
 }
 
-export function Mixer({ doc, project, meters, focusedTrack, onFocusTrack }: Props) {
+export function Mixer({ doc, project, plugins, freezes, meters, focusedTrack, onFocusTrack }: Props) {
   const [editing, setEditing] = useState<Editing | null>(null);
   const tracks = Object.entries(project.tracks).sort(
     ([a, ta], [b, tb]) => ta.order - tb.order || a.localeCompare(b),
@@ -329,8 +439,50 @@ export function Mixer({ doc, project, meters, focusedTrack, onFocusTrack }: Prop
     if (gone) setEditing(null);
   }, [editing, project]);
 
+  // A plugin slot gets the plugin panel instead of the built-in editor.
+  const editingSlot = !editing
+    ? null
+    : "instrument" in editing
+      ? project.tracks[editing.instrument]?.instrument?.kind === PLUGIN_KIND
+        ? instrumentSlot(editing.instrument)
+        : null
+      : editing.insertId;
+  const pluginSlot = editingSlot ? findSlot(project, editingSlot) : undefined;
+
   let editor: React.ReactNode = null;
-  if (editing && "instrument" in editing) {
+  if (pluginSlot) {
+    const trackId = pluginSlot.trackId;
+    const track = trackId ? project.tracks[trackId] : undefined;
+    const where = track?.name ?? "Master";
+    const hash = trackId && track && isFreezable(track) ? freezeHash(project, trackId) : null;
+    editor = (
+      <PluginPanel
+        key={pluginSlot.slot}
+        title={`${pluginSlot.plugin.name} · ${where}`}
+        slot={pluginSlot}
+        status={plugins.status.get(pluginSlot.slot)}
+        frozen={!!trackId && plugins.frozen.has(trackId)}
+        editorOpen={plugins.openEditors.has(pluginSlot.slot)}
+        params={plugins.params.get(pluginSlot.slot)}
+        freeze={
+          trackId && track && hash
+            ? {
+                has: !!track.freeze,
+                stale: track.freeze?.hash !== hash,
+                rendering: freezes.rendering.has(trackId),
+                onFreeze: () => void freezes.freeze(trackId),
+              }
+            : null
+        }
+        onLoadParams={() => void plugins.loadParams(pluginSlot.slot)}
+        onParam={(pid, v) => setPluginParams(doc, pluginSlot.address, { [String(pid)]: v })}
+        onOpenEditor={() => void plugins.openEditor(pluginSlot.slot, `${pluginSlot.plugin.name} · ${where}`)}
+        onCloseEditor={() => void plugins.closeEditor(pluginSlot.slot)}
+        onReload={() => void plugins.reload(pluginSlot.slot)}
+        onClose={() => setEditing(null)}
+      />
+    );
+  } else if (editing && "instrument" in editing) {
     const t = project.tracks[editing.instrument];
     const spec = t && deviceSpec(t.instrument?.kind ?? "synth");
     if (t && spec) {
@@ -379,12 +531,21 @@ export function Mixer({ doc, project, meters, focusedTrack, onFocusTrack }: Prop
             onFocus={() => onFocusTrack(id)}
             editing={editing}
             onEdit={setEditing}
+            plugins={plugins}
           />
         ))}
         {tracks.length === 0 && <div className="empty-hint">Add a track to see its channel strip.</div>}
         <div className="strip master" data-strip="Master">
           <div className="strip-name">Master</div>
-          <InsertList doc={doc} owner={null} inserts={project.master.inserts} editing={editing} onEdit={setEditing} />
+          <InsertList
+            doc={doc}
+            owner={null}
+            inserts={project.master.inserts}
+            editing={editing}
+            onEdit={setEditing}
+            plugins={plugins}
+            frozen={false}
+          />
           <div className="strip-bottom">
             <div className="fader-row">
               <Fader value={project.master.volumeDb} onChange={(v) => setMasterVolume(doc, v)} label="Master volume" />

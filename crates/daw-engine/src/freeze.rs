@@ -38,9 +38,9 @@ pub fn last_plugin_insert(project: &Project, track_id: &str) -> Option<Id> {
     track
         .ordered_inserts()
         .into_iter()
-        .filter(|(_, i)| i.kind == PLUGIN_KIND && i.plugin.is_some())
+        .rev()
+        .find(|(_, i)| i.kind == PLUGIN_KIND && i.plugin.is_some())
         .map(|(id, _)| id.clone())
-        .last()
 }
 
 /// The project reduced to what a freeze of `track_id` hears: that track

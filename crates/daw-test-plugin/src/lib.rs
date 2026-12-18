@@ -11,6 +11,10 @@
 //! * **Test Synth** (`app.collabdaw.test.synth`): instrument. A sine per held
 //!   note at `Level`. Note 127 makes it report `Level = 0.25` as if someone
 //!   turned the knob in its editor.
+//!
+//! Test Gain also has an (empty) embedded editor. Attaching it acts like a
+//! person using it: `Gain` moves to -6 dB inside a gesture and the state
+//! `tag` changes (reported through `mark_dirty`).
 
 #![allow(clippy::missing_safety_doc)]
 
@@ -18,6 +22,7 @@ use clap_sys::audio_buffer::clap_audio_buffer;
 use clap_sys::entry::clap_plugin_entry;
 use clap_sys::events::*;
 use clap_sys::ext::audio_ports::*;
+use clap_sys::ext::gui::*;
 use clap_sys::ext::latency::*;
 use clap_sys::ext::note_ports::*;
 use clap_sys::ext::params::*;
@@ -30,7 +35,7 @@ use clap_sys::process::*;
 use clap_sys::stream::*;
 use clap_sys::version::CLAP_VERSION;
 use std::ffi::{c_char, c_void, CStr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const GAIN_ID: &CStr = c"app.collabdaw.test.gain";
 const SYNTH_ID: &CStr = c"app.collabdaw.test.synth";
@@ -128,6 +133,8 @@ struct Plugin {
     values: [AtomicU64; 3],
     /// State that isn't a parameter.
     tag: AtomicU64,
+    /// The editor was "used": report the Gain move on the next block or flush.
+    edited: AtomicBool,
     sample_rate: f64,
     voices: Vec<Voice>,
 }
@@ -249,6 +256,7 @@ unsafe extern "C" fn process(
     match p.kind {
         Kind::Gain => {
             p.handle_events(pr.in_events, None);
+            p.report_edit(pr.out_events);
             if p.get(1) >= 0.5 {
                 std::process::abort();
             }
@@ -305,6 +313,60 @@ unsafe extern "C" fn process(
     CLAP_PROCESS_CONTINUE
 }
 
+/// Pushes a parameter change (in a gesture when `gesture`) to the host.
+unsafe fn push_param(out: *const clap_output_events, id: clap_id, value: f64, gesture: bool) {
+    if out.is_null() {
+        return;
+    }
+    let o = &*out;
+    let Some(push) = o.try_push else { return };
+    let gesture_event = |type_| clap_event_param_gesture {
+        header: clap_event_header {
+            size: std::mem::size_of::<clap_event_param_gesture>() as u32,
+            time: 0,
+            space_id: CLAP_CORE_EVENT_SPACE_ID,
+            type_,
+            flags: 0,
+        },
+        param_id: id,
+    };
+    if gesture {
+        let begin = gesture_event(CLAP_EVENT_PARAM_GESTURE_BEGIN);
+        push(out, &begin.header);
+    }
+    let ev = clap_event_param_value {
+        header: clap_event_header {
+            size: std::mem::size_of::<clap_event_param_value>() as u32,
+            time: 0,
+            space_id: CLAP_CORE_EVENT_SPACE_ID,
+            type_: CLAP_EVENT_PARAM_VALUE,
+            flags: 0,
+        },
+        param_id: id,
+        cookie: std::ptr::null_mut(),
+        note_id: -1,
+        port_index: -1,
+        channel: -1,
+        key: -1,
+        value,
+    };
+    push(out, &ev.header);
+    if gesture {
+        let end = gesture_event(CLAP_EVENT_PARAM_GESTURE_END);
+        push(out, &end.header);
+    }
+}
+
+impl Plugin {
+    /// Reports an editor edit, if one is pending.
+    unsafe fn report_edit(&mut self, out: *const clap_output_events) {
+        if self.edited.swap(false, Ordering::AcqRel) {
+            self.set(0, -6.0);
+            push_param(out, 0, -6.0, true);
+        }
+    }
+}
+
 unsafe extern "C" fn get_extension(plugin: *const clap_plugin, id: *const c_char) -> *const c_void {
     let id = CStr::from_ptr(id);
     let kind = Plugin::from(plugin).kind;
@@ -318,6 +380,8 @@ unsafe extern "C" fn get_extension(plugin: *const clap_plugin, id: *const c_char
         &NOTE_PORTS as *const _ as *const c_void
     } else if id == CLAP_EXT_LATENCY && kind == Kind::Gain {
         &LATENCY as *const _ as *const c_void
+    } else if id == CLAP_EXT_GUI && kind == Kind::Gain {
+        &GUI as *const _ as *const c_void
     } else {
         std::ptr::null()
     }
@@ -396,10 +460,112 @@ unsafe extern "C" fn params_from_text(
 unsafe extern "C" fn params_flush(
     plugin: *const clap_plugin,
     input: *const clap_input_events,
-    _: *const clap_output_events,
+    output: *const clap_output_events,
 ) {
-    Plugin::from(plugin).handle_events(input, None);
+    let p = Plugin::from(plugin);
+    p.handle_events(input, None);
+    p.report_edit(output);
 }
+
+// ---------------------------------------------------------------- gui
+
+#[cfg(target_os = "macos")]
+const GUI_API: &CStr = CLAP_WINDOW_API_COCOA;
+#[cfg(target_os = "windows")]
+const GUI_API: &CStr = CLAP_WINDOW_API_WIN32;
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+const GUI_API: &CStr = CLAP_WINDOW_API_X11;
+
+unsafe extern "C" fn gui_is_api_supported(
+    _: *const clap_plugin,
+    api: *const c_char,
+    floating: bool,
+) -> bool {
+    !floating && CStr::from_ptr(api) == GUI_API
+}
+unsafe extern "C" fn gui_get_preferred_api(
+    _: *const clap_plugin,
+    api: *mut *const c_char,
+    floating: *mut bool,
+) -> bool {
+    *api = GUI_API.as_ptr();
+    *floating = false;
+    true
+}
+unsafe extern "C" fn gui_create(_: *const clap_plugin, api: *const c_char, floating: bool) -> bool {
+    gui_is_api_supported(std::ptr::null(), api, floating)
+}
+unsafe extern "C" fn gui_destroy(_: *const clap_plugin) {}
+unsafe extern "C" fn gui_set_scale(_: *const clap_plugin, _: f64) -> bool {
+    true
+}
+unsafe extern "C" fn gui_get_size(_: *const clap_plugin, w: *mut u32, h: *mut u32) -> bool {
+    *w = 320;
+    *h = 200;
+    true
+}
+unsafe extern "C" fn gui_can_resize(_: *const clap_plugin) -> bool {
+    false
+}
+unsafe extern "C" fn gui_get_resize_hints(
+    _: *const clap_plugin,
+    _: *mut clap_gui_resize_hints,
+) -> bool {
+    false
+}
+unsafe extern "C" fn gui_adjust_size(_: *const clap_plugin, _: *mut u32, _: *mut u32) -> bool {
+    false
+}
+unsafe extern "C" fn gui_set_size(_: *const clap_plugin, _: u32, _: u32) -> bool {
+    false
+}
+/// Attaching is where the "person" uses the editor.
+unsafe extern "C" fn gui_set_parent(plugin: *const clap_plugin, _: *const clap_window) -> bool {
+    let p = Plugin::from(plugin);
+    p.tag.fetch_add(1, Ordering::AcqRel);
+    p.edited.store(true, Ordering::Release);
+    let host = &*p.host;
+    if let Some(get) = host.get_extension {
+        let state =
+            get(p.host, CLAP_EXT_STATE.as_ptr()) as *const clap_sys::ext::state::clap_host_state;
+        if let Some(mark_dirty) = state.as_ref().and_then(|s| s.mark_dirty) {
+            mark_dirty(p.host);
+        }
+        let params = get(p.host, CLAP_EXT_PARAMS.as_ptr()) as *const clap_host_params;
+        if let Some(flush) = params.as_ref().and_then(|s| s.request_flush) {
+            flush(p.host);
+        }
+    }
+    true
+}
+unsafe extern "C" fn gui_set_transient(_: *const clap_plugin, _: *const clap_window) -> bool {
+    false
+}
+unsafe extern "C" fn gui_suggest_title(_: *const clap_plugin, _: *const c_char) {}
+unsafe extern "C" fn gui_show(_: *const clap_plugin) -> bool {
+    true
+}
+unsafe extern "C" fn gui_hide(_: *const clap_plugin) -> bool {
+    true
+}
+
+static GUI: clap_plugin_gui = clap_plugin_gui {
+    is_api_supported: Some(gui_is_api_supported),
+    get_preferred_api: Some(gui_get_preferred_api),
+    create: Some(gui_create),
+    destroy: Some(gui_destroy),
+    set_scale: Some(gui_set_scale),
+    get_size: Some(gui_get_size),
+    can_resize: Some(gui_can_resize),
+    get_resize_hints: Some(gui_get_resize_hints),
+    adjust_size: Some(gui_adjust_size),
+    set_size: Some(gui_set_size),
+    set_parent: Some(gui_set_parent),
+    set_transient: Some(gui_set_transient),
+    suggest_title: Some(gui_suggest_title),
+    show: Some(gui_show),
+    hide: Some(gui_hide),
+};
 
 static PARAMS: clap_plugin_params = clap_plugin_params {
     count: Some(params_count),
@@ -585,6 +751,7 @@ unsafe extern "C" fn factory_create(
         host,
         values: Default::default(),
         tag: AtomicU64::new(0),
+        edited: AtomicBool::new(false),
         sample_rate: 48_000.0,
         voices: Vec::new(),
     }));

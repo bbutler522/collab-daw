@@ -137,7 +137,26 @@ pub fn serve(shm: PathBuf, signal_name: &str) -> i32 {
         quit: false,
     };
 
-    match EventLoop::<MainMsg>::with_user_event().build_with_policy() {
+    // winit panics (rather than failing) when X11 is there but a library it
+    // loads at run time, such as libxkbcommon-x11, isn't. Treat that like
+    // having no display.
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let built = std::panic::catch_unwind(|| {
+        EventLoop::<MainMsg>::with_user_event()
+            .build_with_policy()
+            .map_err(|e| e.to_string())
+    })
+    .unwrap_or_else(|panic| {
+        let why = panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_default();
+        Err(format!("the window system failed to start: {why}"))
+    });
+    std::panic::set_hook(previous_hook);
+    match built {
         Ok(event_loop) => {
             let proxy = event_loop.create_proxy();
             spawn_stdin_reader(move |m| proxy.send_event(m).is_ok());

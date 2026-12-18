@@ -7,8 +7,11 @@ export const TICKS_PER_QUARTER = 960;
  *    same on every machine (1 stored a local file path).
  * 3: mixer (buses, sends, inserts, master), instrument tracks, MIDI clips
  *    and saved versions. Every new field is optional, so 2 reads as-is.
+ * 4: third-party plugins (inserts and instruments of kind "plugin", with
+ *    a `plugin` reference and a `stateKey`) and frozen renders
+ *    (`Track.freeze`). Also optional fields only.
  */
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 export type Id = string;
 
@@ -66,18 +69,63 @@ export interface Send {
   preFader: boolean;
 }
 
-/** An effect slot. `kind` is a built-in effect from devices.json. */
+/** `kind` of an insert or instrument that is a third-party plugin. */
+export const PLUGIN_KIND = "plugin";
+
+export type PluginFormat = "clap" | "vst3";
+
+/** Which third-party plugin a slot holds. The same on every machine. */
+export interface PluginRef {
+  format: PluginFormat;
+  /** CLAP plugin id, or VST3 class id (32 hex digits). */
+  id: string;
+  /** Shown where the plugin isn't installed. */
+  name: string;
+  vendor: string;
+}
+
+/**
+ * An effect slot. `kind` is a built-in effect from devices.json, or
+ * "plugin" with `plugin` set.
+ */
 export interface Insert {
   order: number;
   kind: string;
   bypass: boolean;
-  /** Values by parameter id; missing ones use the default. */
+  /**
+   * Values by parameter id; missing ones use the default. A plugin's are
+   * keyed by its own parameter ids (decimal), in its own units (CLAP) or
+   * 0..1 (VST3).
+   */
   params: Record<string, number>;
+  plugin?: PluginRef;
+  /**
+   * The plugin's full saved state, `state/<sha256>`, in the same storage
+   * as audio. `params` apply on top of it.
+   */
+  stateKey?: string;
 }
 
 export interface Instrument {
+  /** A built-in instrument from devices.json, or "plugin". */
   kind: string;
   params: Record<string, number>;
+  plugin?: PluginRef;
+  stateKey?: string;
+}
+
+/**
+ * A track bounced through its plugins, for machines that lack one of them.
+ * It replaces the track's clips and instrument, and its inserts up to and
+ * including `throughInsert`; later inserts, the fader and sends stay live.
+ */
+export interface Freeze {
+  /** The rendered audio: an asset in the document, from the song's start. */
+  assetId: Id;
+  /** The last insert it includes; null for the instrument only. */
+  throughInsert: Id | null;
+  /** `freezeHash` of what it was rendered from; stale when that changes. */
+  hash: string;
 }
 
 export interface Master {
@@ -101,6 +149,7 @@ export interface Track {
   sends?: Record<Id, Send>;
   inserts?: Record<Id, Insert>;
   instrument?: Instrument;
+  freeze?: Freeze | null;
 }
 
 export interface Asset {

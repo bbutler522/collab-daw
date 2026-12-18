@@ -6,6 +6,7 @@ import * as Y from "yjs";
 import { PRESENCE_COLORS, peerPlayheadTick, randomPresenceColor, usePeers } from "./collab/presence";
 import { CollabSession, newProjectId, parseJoinCode } from "./collab/session";
 import { useAssetSync } from "./collab/useAssetSync";
+import { usePluginSync } from "./collab/usePluginSync";
 import {
   type AudioInfo,
   type InputStatus,
@@ -14,6 +15,7 @@ import {
   type TakeTarget,
   engine,
 } from "./engine/bridge";
+import { usePlugins } from "./engine/usePlugins";
 import { useSmoothPlayhead, useTransport } from "./engine/useTransport";
 import {
   LOCAL_ORIGIN,
@@ -214,6 +216,22 @@ export default function App() {
   const waitingCount = [...assetSync.status.values()].filter(
     (s) => s === "waiting" || s === "downloading",
   ).length;
+
+  // ------------------------------------------------------------- plugins
+
+  const plugins = usePlugins(doc, project, flash);
+  const pluginSync = usePluginSync({
+    doc,
+    project,
+    session,
+    server: assetServer,
+    peers,
+    installed: plugins.list.plugins,
+    hostFound: plugins.list.hostFound,
+    playing: transport.playing,
+    onError: flash,
+  });
+  const scanningName = plugins.scanningPath ? baseName(plugins.scanningPath) : null;
 
   // ------------------------------------------------------------ presence
 
@@ -935,6 +953,8 @@ export default function App() {
           <Mixer
             doc={doc}
             project={project}
+            plugins={plugins}
+            freezes={pluginSync}
             meters={transport.meters}
             focusedTrack={focusedTrack}
             onFocusTrack={setFocusedTrack}
@@ -969,6 +989,16 @@ export default function App() {
         {busy && <span className="busy">{busy}</span>}
         {waitingCount > 0 && <span className="busy">Fetching {waitingCount} audio file(s)…</span>}
         {missingCount > 0 && <span className="warn">{missingCount} audio file(s) missing</span>}
+        {plugins.list.scanning && (
+          <span className="busy">Scanning plugins{scanningName ? `: ${scanningName}` : "…"}</span>
+        )}
+        {pluginSync.rendering.size > 0 && <span className="busy">Freezing {pluginSync.rendering.size} track(s)…</span>}
+        {pluginSync.missing.length > 0 && (
+          <span className="warn" title={pluginSync.missing.join("\n")}>
+            {pluginSync.missing.length} plugin(s) not installed here
+          </span>
+        )}
+        {engine.native && !plugins.list.hostFound && <span className="warn">Plugin host missing: plugins are off</span>}
         {message && <span className="message">{message}</span>}
       </footer>
     </div>

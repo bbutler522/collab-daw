@@ -25,19 +25,23 @@ import * as Y from "yjs";
 import {
   type Asset,
   type Clip,
+  type Freeze,
   type Id,
   type Insert,
   type Note,
+  type PluginRef,
   type ProjectJSON,
   type Send,
   type TempoPoint,
   type Track,
   type TrackKind,
   type Version,
+  PLUGIN_KIND,
   SCHEMA_VERSION,
   TICKS_PER_QUARTER,
 } from "./types";
 import { defaultParams } from "./devices";
+import type { SlotAddress } from "./plugins";
 
 /** Transaction origin for this user's edits; the undo manager tracks it. */
 export const LOCAL_ORIGIN = "local-user";
@@ -182,7 +186,7 @@ export function migrateJSON(json: ProjectJSON): LoadedProject["legacyPaths"] {
       json.assets[id] = { ...a, storageKey: storageKeyFor(a.sha256) };
     }
   }
-  // 3 only added optional fields.
+  // 3 and 4 only added optional fields.
   json.master ??= { volumeDb: 0, inserts: {} };
   json.meta = { ...json.meta, schemaVersion: SCHEMA_VERSION };
   return legacyPaths;
@@ -407,6 +411,137 @@ export function setInstrumentParam(doc: Y.Doc, trackId: Id, param: string, value
     }
     childMap<number>(inst as Y.Map<unknown>, "params").set(param, value);
   });
+}
+
+// ---------------------------------------------------------------- plugins
+
+/**
+ * Adds a third-party plugin at the end of a chain. Its parameters start
+ * empty (the plugin's own defaults) until someone changes one or its state
+ * is captured.
+ */
+export function addPluginInsert(doc: Y.Doc, owner: ChainOwner, plugin: PluginRef): Id {
+  return edit(doc, () => {
+    const chain = insertsOf(doc, owner);
+    const last = [...chain.values()].reduce((m, i) => Math.max(m, i.get("order") as number), 0);
+    const id = newId();
+    const ins: Insert = { order: last + 1, kind: PLUGIN_KIND, bypass: false, params: {}, plugin: { ...plugin } };
+    chain.set(id, toYMap(ins));
+    return id;
+  });
+}
+
+/** Swaps an instrument track's instrument: a plugin, or `null` for the built-in synth. */
+export function setInstrumentPlugin(doc: Y.Doc, trackId: Id, plugin: PluginRef | null) {
+  edit(doc, () => {
+    const t = trackMap(doc, trackId);
+    t.set(
+      "instrument",
+      toYMap(
+        plugin
+          ? { kind: PLUGIN_KIND, params: {}, plugin: { ...plugin } }
+          : { kind: "synth", params: defaultParams("synth") },
+      ),
+    );
+  });
+}
+
+/** The Y.Map holding a plugin slot (an insert or an instrument), if it's still there. */
+function slotMap(doc: Y.Doc, at: SlotAddress): Y.Map<unknown> | undefined {
+  if (at.kind === "instrument") {
+    const t = tracks(doc).get(at.trackId);
+    const inst = t?.get("instrument");
+    return inst instanceof Y.Map ? inst : undefined;
+  }
+  if (at.owner !== null && !tracks(doc).has(at.owner)) return undefined;
+  return insertsOf(doc, at.owner).get(at.insertId);
+}
+
+/**
+ * Writes plugin parameter values. `origin` is LOCAL_ORIGIN for knob turns
+ * (undoable), BACKGROUND_ORIGIN for values read back from the plugin.
+ */
+export function setPluginParams(
+  doc: Y.Doc,
+  at: SlotAddress,
+  values: Record<string, number>,
+  origin: string = LOCAL_ORIGIN,
+) {
+  doc.transact(() => {
+    const m = slotMap(doc, at);
+    if (!m) return;
+    const params = childMap<number>(m, "params");
+    for (const [id, v] of Object.entries(values)) {
+      if (Number.isFinite(v) && params.get(id) !== v) params.set(id, v);
+    }
+  }, origin);
+}
+
+/**
+ * Records a captured plugin state and the parameter values read with it.
+ * Collaborators' copies of the plugin load it.
+ */
+export function setPluginState(
+  doc: Y.Doc,
+  at: SlotAddress,
+  stateKey: string,
+  params: Record<string, number>,
+  origin: string = LOCAL_ORIGIN,
+) {
+  doc.transact(() => {
+    const m = slotMap(doc, at);
+    if (!m) return;
+    if (m.get("stateKey") !== stateKey) m.set("stateKey", stateKey);
+    const p = childMap<number>(m, "params");
+    for (const [id, v] of Object.entries(params)) {
+      if (Number.isFinite(v) && p.get(id) !== v) p.set(id, v);
+    }
+  }, origin);
+}
+
+/** True if any clip or other track's freeze still uses an asset. */
+function assetInUse(doc: Y.Doc, assetId: Id, exceptTrack: Id): boolean {
+  for (const [tid, t] of tracks(doc).entries()) {
+    const f = t.get("freeze");
+    const fid = f instanceof Y.Map ? f.get("assetId") : (f as Freeze | null | undefined)?.assetId;
+    if (tid !== exceptTrack && fid === assetId) return true;
+    for (const c of clipsOf(t).values()) {
+      const src = c.get("source");
+      const id = src instanceof Y.Map ? src.get("assetId") : (src as { assetId?: Id } | undefined)?.assetId;
+      if (id === assetId) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Stores a track's frozen render (adding its audio), or clears it with
+ * `null`. The previous render's audio leaves the project when nothing else
+ * uses it. Automatic refreshes pass BACKGROUND_ORIGIN, so they're not part
+ * of anyone's undo.
+ */
+export function setFreeze(
+  doc: Y.Doc,
+  trackId: Id,
+  freeze: { asset: Asset; throughInsert: Id | null; hash: string } | null,
+  origin: string = LOCAL_ORIGIN,
+) {
+  doc.transact(() => {
+    const t = tracks(doc).get(trackId);
+    if (!t) return;
+    const old = t.get("freeze");
+    const oldAsset = old instanceof Y.Map ? (old.get("assetId") as Id) : (old as Freeze | null | undefined)?.assetId;
+    if (freeze) {
+      if (!assets(doc).has(freeze.asset.sha256)) assets(doc).set(freeze.asset.sha256, freeze.asset);
+      const value: Freeze = { assetId: freeze.asset.sha256, throughInsert: freeze.throughInsert, hash: freeze.hash };
+      t.set("freeze", toYMap(value));
+    } else if (old !== undefined) {
+      t.delete("freeze");
+    }
+    if (oldAsset && oldAsset !== freeze?.asset.sha256 && !assetInUse(doc, oldAsset, trackId)) {
+      assets(doc).delete(oldAsset);
+    }
+  }, origin);
 }
 
 // ------------------------------------------------------------------- MIDI

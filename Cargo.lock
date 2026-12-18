@@ -458,6 +458,7 @@ dependencies = [
  "daw-assets",
  "daw-engine",
  "daw-model",
+ "daw-plugin-ipc",
  "log",
  "serde",
  "serde_json",

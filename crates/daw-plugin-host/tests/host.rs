@@ -260,3 +260,57 @@ fn a_slow_plugin_misses_its_deadline_without_blocking() {
         RtOutcome::Processed
     );
 }
+
+/// Needs a window system: runs where `DISPLAY` (or Wayland) is set, e.g.
+/// under `xvfb-run`, and on Mac and Windows desktops.
+fn has_display() -> bool {
+    cfg!(any(target_os = "macos", target_os = "windows"))
+        || std::env::var_os("DISPLAY").is_some()
+        || std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
+#[test]
+fn editor_opens_in_a_window_and_reports_edits() {
+    if !has_display() {
+        eprintln!("skipped: no display");
+        return;
+    }
+    let (h, rx) = start(TEST_GAIN);
+    let reply = h
+        .call(
+            Request::OpenEditor {
+                title: "Test Gain".into(),
+            },
+            Duration::from_secs(10),
+        )
+        .unwrap();
+    assert!(matches!(reply, Reply::Editor { opened: true }), "{reply:?}");
+    // The fixture "uses" its editor when attached: a gesture moving Gain to
+    // -6 dB, and a state change.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (mut gain, mut dirty, mut gestures) = (None, false, 0);
+    while (gain.is_none() || !dirty || gestures < 2) && Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(HostEvent::Plugin(Event::ParamChanged { id: 0, value })) => gain = Some(value),
+            Ok(HostEvent::Plugin(Event::StateDirty)) => dirty = true,
+            Ok(HostEvent::Plugin(Event::ParamGesture { id: 0, .. })) => gestures += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(gain, Some(-6.0));
+    assert!(dirty, "state marked dirty");
+    assert_eq!(gestures, 2, "begin and end");
+    h.call(Request::CloseEditor, Duration::from_secs(5))
+        .unwrap();
+    // Opens again after closing.
+    let reply = h
+        .call(
+            Request::OpenEditor {
+                title: "Test Gain".into(),
+            },
+            Duration::from_secs(10),
+        )
+        .unwrap();
+    assert!(matches!(reply, Reply::Editor { opened: true }), "{reply:?}");
+    h.shutdown(Duration::from_secs(5));
+}
