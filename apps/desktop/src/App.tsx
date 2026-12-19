@@ -4,7 +4,9 @@ import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialo
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import * as Y from "yjs";
 import { PRESENCE_COLORS, peerPlayheadTick, randomPresenceColor, usePeers } from "./collab/presence";
-import { CollabSession, newProjectId, parseJoinCode } from "./collab/session";
+import { accountFor } from "./account/api";
+import { loadServices, saveServices } from "./account/config";
+import { CollabSession } from "./collab/session";
 import { useAssetSync } from "./collab/useAssetSync";
 import { usePluginSync } from "./collab/usePluginSync";
 import {
@@ -19,6 +21,7 @@ import { usePlugins } from "./engine/usePlugins";
 import { useSmoothPlayhead, useTransport } from "./engine/useTransport";
 import {
   LOCAL_ORIGIN,
+  ReadOnlyError,
   addAsset,
   addClip,
   addMidiTakes,
@@ -29,6 +32,7 @@ import {
   docToJSON,
   duplicateClip,
   initProjectDoc,
+  isDocReadOnly,
   removeClip,
   setAssetPeaksKey,
   setProjectName,
@@ -40,7 +44,7 @@ import {
 import { useProjectDoc } from "./project/useProject";
 import type { Id, Peaks, ProjectJSON, TrackKind, Version } from "./project/types";
 import { assetSeconds } from "./project/types";
-import { type CollabSettings, CollabPanel } from "./ui/CollabPanel";
+import { type PresenceSettings, SharePanel } from "./ui/SharePanel";
 import { DEFAULT_RECORD_SETTINGS, type RecordSettings, RecordPanel } from "./ui/RecordPanel";
 import { Mixer } from "./ui/Mixer";
 import { PianoRoll } from "./ui/PianoRoll";
@@ -76,15 +80,14 @@ const KEY_NOTES: Record<string, number> = {
 
 const SETTINGS_KEY = "collab-daw:collab-settings";
 
-function loadSettings(): CollabSettings {
-  const defaults: CollabSettings = {
-    serverUrl: "ws://localhost:1234",
-    token: "",
+function loadSettings(): PresenceSettings {
+  const defaults: PresenceSettings = {
     userName: "Me",
     color: randomPresenceColor(),
   };
   try {
-    return { ...defaults, ...JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? "{}") };
+    const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? "{}") as Partial<PresenceSettings>;
+    return { userName: saved.userName ?? defaults.userName, color: saved.color ?? defaults.color };
   } catch {
     return defaults;
   }
@@ -132,7 +135,15 @@ export default function App() {
 
   const [collabSettings, setCollabSettings] = useState(loadSettings);
   useEffect(() => localStorage.setItem(SETTINGS_KEY, JSON.stringify(collabSettings)), [collabSettings]);
+  const [services, setServices] = useState(loadServices);
+  const account = useMemo(() => accountFor(services), [services]);
+  const user = useSyncExternalStore(
+    useCallback((cb: () => void) => account.subscribe(cb), [account]),
+    () => account.user,
+  );
   const [session, setSession] = useState<CollabSession | null>(null);
+  /** The shared project that's open (its name as listed in Supabase). */
+  const [sharedProject, setSharedProject] = useState<{ id: string; name: string } | null>(null);
   const sessionStatus = useSyncExternalStore(
     useCallback((cb: () => void) => session?.subscribe(cb) ?? (() => {}), [session]),
     () => session?.status ?? null,
@@ -621,46 +632,105 @@ export default function App() {
     setFilePath(null);
   }, [confirmLeave, switchDoc]);
 
-  /** Puts the open project on the server under a new id and starts sharing it. */
-  const shareProject = useCallback(() => {
-    if (session) return;
-    setSession(
-      new CollabSession(doc, {
-        serverUrl: collabSettings.serverUrl,
-        project: newProjectId(),
-        token: collabSettings.token,
+  /** Connects `target` to a shared project as the signed-in user. */
+  const connectSession = useCallback(
+    (target: Y.Doc, id: string) =>
+      new CollabSession(target, {
+        serverUrl: services.syncUrl,
+        project: id,
+        freshToken: () => account.freshToken(),
+        accessToken: () => account.accessToken,
         user: me,
       }),
-    );
-  }, [session, doc, collabSettings, me]);
+    [services.syncUrl, account, me],
+  );
+
+  /** Creates a project in your account from the open one and starts sharing it. */
+  const shareProject = useCallback(async () => {
+    if (session) return;
+    const name = project.meta.name || "Untitled";
+    const id = await account.createProject(name);
+    setSession(connectSession(doc, id));
+    setSharedProject({ id, name });
+  }, [session, project.meta.name, account, connectSession, doc]);
 
   /**
-   * Joins a shared project. Starts from an empty document so the server's
-   * copy arrives without our defaults merging into it.
+   * Opens one of your shared projects. Starts from an empty document so
+   * the server's copy arrives without our defaults merging into it.
    */
-  const joinProject = useCallback(
-    (code: string) => {
-      const parsed = parseJoinCode(code);
-      if (!parsed || !confirmLeave()) return;
+  const openSharedProject = useCallback(
+    async (id: string) => {
+      if (session?.project === id) return;
+      if (!confirmLeave()) return;
+      const name = (await account.listProjects()).find((p) => p.id === id)?.name ?? "Shared project";
       const next = new Y.Doc();
       switchDoc(next);
       setFilePath(null);
-      const s = new CollabSession(next, {
-        serverUrl: parsed.serverUrl,
-        project: parsed.project,
-        token: collabSettings.token,
-        user: me,
+      const s = connectSession(next, id);
+      void s.whenLoaded().then(() => {
+        // An empty project (nobody has opened it yet) gets the usual
+        // starting content, unless we may only view it.
+        if (!isDocReadOnly(next)) initProjectDoc(next, name);
       });
-      void s.whenLoaded().then(() => initProjectDoc(next));
       setSession(s);
+      setSharedProject({ id, name });
     },
-    [confirmLeave, switchDoc, collabSettings.token, me],
+    [session, confirmLeave, account, switchDoc, connectSession],
+  );
+
+  const joinWithInvite = useCallback(
+    async (code: string) => {
+      const id = await account.acceptInvite(code);
+      await openSharedProject(id);
+    },
+    [account, openSharedProject],
   );
 
   const leaveProject = useCallback(() => {
     // The document stays open as a local copy that can be saved.
     setSession(null);
-    flash("Left the shared project. This is now a local copy.");
+    flash("Disconnected. This is now a local copy.");
+  }, [flash]);
+
+  useEffect(() => {
+    if (!session) setSharedProject(null);
+  }, [session]);
+
+  // Signing out (or switching servers) ends the shared session.
+  useEffect(() => {
+    if (!user) setSession(null);
+  }, [user]);
+
+  // Signing in takes your name from your profile, unless you change it
+  // while that loads.
+  const userName = useRef(collabSettings.userName);
+  userName.current = collabSettings.userName;
+  useEffect(() => {
+    if (!user) return;
+    const before = userName.current;
+    account
+      .displayName()
+      .then((name) => {
+        if (name && userName.current === before) setCollabSettings((s) => ({ ...s, userName: name }));
+      })
+      .catch(() => {});
+  }, [account, user]);
+
+  // Edits refused because we're only viewing explain themselves.
+  useEffect(() => {
+    const onError = (e: ErrorEvent | PromiseRejectionEvent) => {
+      const err = "reason" in e ? e.reason : e.error;
+      if (err instanceof ReadOnlyError) {
+        e.preventDefault();
+        flash(err.message);
+      }
+    };
+    window.addEventListener("error", onError);
+    window.addEventListener("unhandledrejection", onError);
+    return () => {
+      window.removeEventListener("error", onError);
+      window.removeEventListener("unhandledrejection", onError);
+    };
   }, [flash]);
 
   const openProject = useCallback(async () => {
@@ -880,16 +950,26 @@ export default function App() {
           />
         }
         collab={
-          <CollabPanel
+          <SharePanel
+            account={account}
+            user={user}
+            services={services}
+            onServices={(next) => {
+              saveServices(next);
+              setSession(null);
+              setServices(next);
+            }}
             settings={collabSettings}
             onSettings={setCollabSettings}
-            code={session?.code ?? null}
+            project={sharedProject}
             status={sessionStatus}
             peers={peers}
             me={me}
             onShare={shareProject}
-            onJoin={joinProject}
-            onLeave={leaveProject}
+            onOpen={(id) => void openSharedProject(id).catch((e) => flash(String(e)))}
+            onJoinInvite={joinWithInvite}
+            onDisconnect={leaveProject}
+            onError={flash}
           />
         }
       />

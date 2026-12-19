@@ -324,6 +324,31 @@ button.primary:hover:not(:disabled) { background: #075985; }
 .collab-status.connecting, .collab-status.offline { color: #fbbf24; }
 .collab-status.unauthorized { color: var(--danger); }
 .collab-people { font-size: 12px; color: var(--muted); }
+.collab-button.readonly { color: #60a5fa; border-color: #1e3a8a; }
+.collab-status.readonly { color: #60a5fa; }
+.collab-popover { max-height: calc(100vh - 80px); overflow-y: auto; }
+.collab-popover .stack { display: flex; flex-direction: column; gap: 10px; }
+.collab-popover select {
+  background: #05080e;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text);
+  padding: 4px;
+}
+.collab-heading { font-weight: 600; }
+.collab-popover .account-row { align-items: center; justify-content: space-between; }
+.collab-popover .account-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button.link { background: none; border: none; padding: 0; color: #60a5fa; font-size: 12px; }
+button.link:hover:not(:disabled) { background: none; text-decoration: underline; }
+button.danger { color: var(--danger); }
+.project-list, .member-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.project-list button { width: 100%; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; text-align: left; }
+.project-name { font-weight: 600; }
+.member-list li { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.member-list .member-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.member-list button.icon { padding: 2px 6px; }
+.servers summary { font-size: 11px; color: var(--muted); cursor: pointer; }
+.servers[open] { display: flex; flex-direction: column; gap: 8px; }
 
 /* Other people's playheads, cursors and selections. */
 .peer-playhead {

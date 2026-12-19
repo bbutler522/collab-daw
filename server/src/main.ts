@@ -1,12 +1,22 @@
-import { configFromEnv } from "./config.js";
+import { ConfigError, configFromEnv } from "./config.js";
 import { createCollabServer } from "./server.js";
 
-const config = configFromEnv();
+let config;
+try {
+  config = configFromEnv();
+} catch (e) {
+  if (e instanceof ConfigError) {
+    console.error(e.message);
+    process.exit(1);
+  }
+  throw e;
+}
 const app = createCollabServer(config);
 await app.listen();
 console.log(
-  `Collab DAW sync server on ${app.url} (assets: ${config.s3 ? `s3://${config.s3.bucket}` : config.dataDir}` +
-    `${config.token ? "" : ", no token: development only"})`,
+  `Collab DAW sync server on ${app.url} (auth: ${config.auth.supabaseUrl}, assets: ${
+    config.s3 ? `s3://${config.s3.bucket}` : config.dataDir
+  })`,
 );
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
