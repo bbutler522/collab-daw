@@ -23,7 +23,12 @@ build() {
 }
 
 if [ "$TARGET" = universal-apple-darwin ]; then
-  for t in aarch64-apple-darwin x86_64-apple-darwin; do build "$t"; done
+  # tauri-build checks for the per-architecture sidecars while it compiles
+  # each half of the app, then the bundler takes the universal one.
+  for t in aarch64-apple-darwin x86_64-apple-darwin; do
+    build "$t"
+    cp "$ROOT/target/$t/release/$BIN" "$DEST/$BIN-$t"
+  done
   lipo -create -output "$DEST/$BIN-$TARGET" \
     "$ROOT/target/aarch64-apple-darwin/release/$BIN" \
     "$ROOT/target/x86_64-apple-darwin/release/$BIN"
