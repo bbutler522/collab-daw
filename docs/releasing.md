@@ -41,6 +41,22 @@ npx tauri build --target universal-apple-darwin --config src-tauri/tauri.release
 
 The same environment variables as in CI switch on signing locally.
 
+## Backend addresses
+
+Release builds bake in where the backend is (see
+[deployment.md](deployment.md)). Set these as repository **variables** (not
+secrets; the Supabase key is the public publishable key):
+
+| Variable | Value |
+|---|---|
+| `VITE_SUPABASE_URL` | `https://<ref>.supabase.co` |
+| `VITE_SUPABASE_KEY` | The Supabase publishable key |
+| `VITE_SYNC_URL` | `wss://<your sync host>` |
+
+Without them the installers look for a local Supabase and sync server, so
+sign-in won't work for anyone else until they change it under
+*Share > Servers*.
+
 ## Without any secrets
 
 Everything below is optional. With no secrets the workflow still produces

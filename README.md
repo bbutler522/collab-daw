@@ -4,11 +4,12 @@ A desktop digital audio workstation built for real-time collaboration: several
 people arranging, recording and mixing the same song at once, with every
 machine rendering the audio itself.
 
-**Status: milestone 5.** A timeline that imports, records, arranges and plays
+**Status: milestone 7.** A timeline that imports, records, arranges and plays
 audio and MIDI, a mixer with buses, sends, built-in effects and hosted
 CLAP/VST3 plugins, and named versions, all of which several people can edit
-live through a small sync server. See
-[docs/architecture.md](docs/architecture.md) and [docs/plugins.md](docs/plugins.md).
+live. People sign in, own their projects and invite others to edit or just
+listen, and can jam together in real time. See [docs/architecture.md](docs/architecture.md),
+[docs/plugins.md](docs/plugins.md) and [docs/deployment.md](docs/deployment.md).
 Installers for macOS and Windows are built by the Release workflow; see
 [docs/releasing.md](docs/releasing.md).
 
@@ -108,8 +109,17 @@ Installers for macOS and Windows are built by the Release workflow; see
 
 ### Collaboration
 
-- **Share** puts the open project on a sync server and gives a join code
-  (`ws://host:1234#projectid`). Others paste it under **Share → join**.
+- **Share** asks you to sign in (an emailed 6-digit code, no password; the
+  first sign-in creates your account), then puts the open project in your
+  account and on the sync server. Your shared projects are listed under
+  **Share** to open again on any machine.
+- **Invites.** The owner creates an invite code that lets people join as
+  **Can edit** or **Can view**. Codes expire after 7 days and can be
+  revoked. The owner can change anyone's role or remove them, and it takes
+  effect within seconds, even for people who are connected. Others can
+  leave a project.
+- **View only**: viewers hear and see everything live, with presence, but
+  the app and the server refuse their edits.
 - Every edit (tracks, clips, notes, mixer, effect knobs, versions, tempo,
   names) shows up for everyone live. Edits to different things never conflict; the same fader moved by
   two people ends wherever the last move left it.
@@ -122,6 +132,24 @@ Installers for macOS and Windows are built by the Release workflow; see
 - Undo is per person: it reverts your own edits, not other people's.
 - Offline edits are kept locally and merge when the connection returns.
 
+### Live jamming
+
+- **Jam** in the toolbar (in a shared project) starts or joins the
+  project's jam. Everyone hears themselves straight away and the others a
+  little later: **Tight** (as little as the network allows, for players on
+  one network or in one city) or **One bar behind** (exactly a bar late, in
+  time with the song, from anywhere).
+- Others hear the instrument track you're playing live (MIDI keyboard or
+  Keys), and your audio input if you turn on *Send my audio input*.
+- While jamming, play and stop start and stop everyone together, lined up
+  to the millisecond.
+- The panel shows each player's connection, round trip and how far behind
+  you hear them, with a light that flickers as their audio arrives.
+- Viewers can join to listen but not play. Audio goes peer to peer
+  (WebRTC, Opus); a TURN relay can be configured for strict networks.
+- Recording works as usual during a jam: your take is your own
+  full-quality input, and it reaches everyone through the project.
+
 ## Layout
 
 ```
@@ -132,13 +160,17 @@ crates/daw-assets    Local content-addressed asset cache, upload/download client
 crates/daw-plugin-ipc   Talking to plugin host processes; plugin scanning
 crates/daw-plugin-host  The plugin host binary (CLAP, and VST3 through a C++ shim)
 crates/daw-test-plugin  A tiny CLAP plugin the tests host
+crates/daw-jam       Live jamming: WebRTC peers, Opus, clock sync, playout timing
 apps/desktop         Tauri 2 app: React + TypeScript UI, Yjs document
   src/project        Yjs document, edit operations, undo, tempo map (TS)
   src/collab         Sync session, presence, asset sync
   src/engine         Bridge to the Rust side (Tauri commands and events)
   src/ui             Timeline, track headers, toolbar
   src-tauri          Tauri shell and commands wiring the UI to the engine
-server               Sync server: Hocuspocus (Yjs) relay + asset storage (Node)
+  src/account        Sign-in, projects, members and invites (Supabase)
+server               Sync server: Hocuspocus (Yjs) relay, access checks, Postgres
+                     document storage, asset storage (disk or S3/R2) (Node)
+supabase             Database schema and row-level security, local Supabase config
 ```
 
 ## Develop
@@ -146,7 +178,8 @@ server               Sync server: Hocuspocus (Yjs) relay + asset storage (Node)
 Prerequisites: Rust (stable), Node 20+, and the
 [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your OS
 (Xcode command line tools on macOS, WebView2 + MSVC build tools on Windows;
-`libwebkit2gtk-4.1-dev` and `libasound2-dev` on Linux).
+`libwebkit2gtk-4.1-dev` and `libasound2-dev` on Linux), plus CMake, which
+builds the bundled Opus codec for jamming.
 
 ```sh
 cd apps/desktop
@@ -155,13 +188,20 @@ npm run tauri dev        # run the app with hot reload
 npm run tauri build      # build an installer for this OS
 ```
 
-Run a sync server to collaborate (see [server/README.md](server/README.md)):
+To collaborate locally, run Supabase (needs Docker and the
+[Supabase CLI](https://supabase.com/docs/guides/local-development)) and the
+sync server (see [server/README.md](server/README.md)):
 
 ```sh
+supabase start           # accounts and database; sign-in emails at http://127.0.0.1:54324
 cd server
 npm install
-npm run dev              # ws://localhost:1234, no token, data in ./data
+cp .env.example .env
+npm run dev              # ws://localhost:1234
 ```
+
+The app uses these local services by default. For a real deployment, see
+[docs/deployment.md](docs/deployment.md).
 
 Two copies of the app on one machine need separate data folders, or the
 second will find the first one's audio cache. On Linux:
@@ -177,7 +217,7 @@ Tests and checks:
 cargo test --workspace                 # model, engine, plugin host (no audio device needed)
 cargo clippy --workspace --all-targets -- -D warnings
 cd apps/desktop && npm test && npm run typecheck
-cd server && npm test && npm run typecheck
+cd server && npm test && npm run typecheck   # needs `supabase start` (or `supabase db start`)
 ```
 
 Play a file straight through the engine, without the UI:

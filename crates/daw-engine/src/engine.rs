@@ -3,10 +3,11 @@
 use crate::arrangement::{Arrangement, Meters};
 use crate::decode::{self, DecodeError};
 use crate::input::InputShared;
+use crate::jam_io::{DeviceClock, FrameRing, JamFlags, JamIo, PlayoutRing, ScheduledStart};
 use crate::plugins::{PluginEvent, PluginManager};
 use crate::recording::RecordMarks;
 use crate::renderer::{
-    Command, CountIn, MidiEvent, RecordedMidi, Renderer, Shared, TransportState,
+    Command, CountIn, JamParts, MidiEvent, RecordedMidi, Renderer, Shared, TransportState,
 };
 use crate::{AudioData, Peaks};
 use daw_model::{Asset, Project};
@@ -65,6 +66,7 @@ pub struct Engine {
     plugins: PluginManager,
     /// Tracks the last compile played from their frozen render.
     frozen: Vec<String>,
+    jam: JamIo,
 }
 
 impl Engine {
@@ -75,12 +77,31 @@ impl Engine {
         let shared = Arc::new(Shared::new());
         let input = Arc::new(InputShared::default());
         let (midi_tx, midi_rx) = RingBuffer::new(MIDI_RECORD_DEPTH);
+        let jam = JamIo {
+            sample_rate,
+            input: Arc::clone(&input.jam_tap),
+            live: Arc::new(FrameRing::default()),
+            playout: Arc::new(PlayoutRing::new(
+                sample_rate as usize * crate::jam_io::PLAYOUT_SECONDS,
+            )),
+            output_clock: Arc::new(DeviceClock::default()),
+            input_clock: Arc::clone(&input.jam_clock),
+            shared: Arc::clone(&shared),
+            input_shared: Arc::clone(&input),
+            jam: Arc::new(JamFlags::default()),
+        };
         let renderer = Renderer::new(
             cmd_rx,
             gc_tx,
             Arc::clone(&shared),
             Arc::clone(&input),
             midi_tx,
+            JamParts {
+                live: Arc::clone(&jam.live),
+                playout: Arc::clone(&jam.playout),
+                clock: Arc::clone(&jam.output_clock),
+                flags: Arc::clone(&jam.jam),
+            },
             sample_rate,
         );
         let engine = Self {
@@ -98,6 +119,7 @@ impl Engine {
             midi_take: Vec::new(),
             plugins: PluginManager::new(sample_rate),
             frozen: Vec::new(),
+            jam,
         };
         (engine, renderer)
     }
@@ -250,6 +272,20 @@ impl Engine {
     pub fn take_recorded_midi(&mut self) -> Vec<RecordedMidi> {
         self.collect_midi();
         std::mem::take(&mut self.midi_take)
+    }
+
+    /// The hand-offs a jam session uses (see [`crate::jam_io`]).
+    pub fn jam_io(&self) -> JamIo {
+        self.jam.clone()
+    }
+
+    /// Starts playing from `position` (frames) exactly at `device_frame`,
+    /// the way everyone in a jam starts together.
+    pub fn play_at(&mut self, device_frame: u64, position: u64) -> Result<(), EngineError> {
+        self.send(Command::PlayAt(ScheduledStart {
+            device_frame,
+            position,
+        }))
     }
 
     pub fn play(&mut self) -> Result<(), EngineError> {

@@ -8,45 +8,36 @@
 //
 // Presence (who is here, their cursor, selection and playhead) travels on
 // the same socket as Yjs awareness and is never stored.
+//
+// The connection authenticates with the signed-in user's Supabase access
+// token. The server says whether we may write (owners and editors) or only
+// read (viewers); a read-only session makes the document read-only here
+// too, so the screen never shows edits nobody else will see.
 
 import { HocuspocusProvider, WebSocketStatus } from "@hocuspocus/provider";
 import { IndexeddbPersistence } from "y-indexeddb";
 import type * as Y from "yjs";
 import type { AssetServer } from "../engine/bridge";
+import { setDocReadOnly } from "../project/doc";
 import type { LocalPresence } from "./presence";
 
 export interface SessionConfig {
   /** ws:// or wss:// URL of the sync server. */
   serverUrl: string;
-  /** Project id on the server: letters, digits, - and _. */
+  /** The project's id (its row in Supabase). */
   project: string;
-  token: string;
+  /** A valid access token for the signed-in user; called on every (re)connect. */
+  freshToken(): Promise<string>;
+  /** The current access token, for asset requests. */
+  accessToken(): string | null;
   user: { name: string; color: string };
 }
 
-export type SessionStatus = "connecting" | "connected" | "offline" | "unauthorized";
-
-export const PROJECT_ID = /^[A-Za-z0-9_-]{1,64}$/;
-
-/** A short random project id that is easy to read out or paste. */
-export function newProjectId(): string {
-  const alphabet = "abcdefghijkmnpqrstuvwxyz23456789";
-  const bytes = crypto.getRandomValues(new Uint8Array(10));
-  return Array.from(bytes, (b) => alphabet[b % alphabet.length]).join("");
-}
-
 /**
- * A join code carries everything another person needs except the token:
- * `<server url>#<project id>`.
+ * `readonly`: connected as a viewer, so edits are refused.
+ * `unauthorized`: the server refused us (signed out, or no longer a member).
  */
-export function joinCode(serverUrl: string, project: string): string {
-  return `${serverUrl.replace(/\/+$/, "")}#${project}`;
-}
-
-export function parseJoinCode(code: string): { serverUrl: string; project: string } | null {
-  const m = /^(wss?:\/\/[^#\s]+)#([A-Za-z0-9_-]{1,64})$/.exec(code.trim());
-  return m ? { serverUrl: m[1], project: m[2] } : null;
-}
+export type SessionStatus = "connecting" | "connected" | "readonly" | "offline" | "unauthorized";
 
 export class CollabSession {
   readonly provider: HocuspocusProvider;
@@ -69,37 +60,55 @@ export class CollabSession {
       url: config.serverUrl,
       name: config.project,
       document: doc,
-      token: config.token || null,
+      token: () => config.freshToken(),
       onStatus: ({ status }) => {
         if (this.statusValue === "unauthorized") return;
         this.setStatus(
           status === WebSocketStatus.Connected && this.syncedOnce
-            ? "connected"
+            ? this.connectedStatus()
             : status === WebSocketStatus.Disconnected
               ? "offline"
               : "connecting",
         );
       },
+      onAuthenticated: ({ scope }) => {
+        this.readOnly = scope === "readonly";
+        setDocReadOnly(doc, this.readOnly);
+        if (this.syncedOnce) this.setStatus(this.connectedStatus());
+      },
       onSynced: ({ state }) => {
         if (!state) return;
         this.syncedOnce = true;
-        this.setStatus("connected");
+        this.setStatus(this.connectedStatus());
       },
       onAuthenticationFailed: () => this.setStatus("unauthorized"),
     });
     this.setPresence({ user: config.user, cursor: null, selection: null, playhead: null });
   }
 
+  private readOnly = false;
+
+  private connectedStatus(): SessionStatus {
+    return this.readOnly ? "readonly" : "connected";
+  }
+
   get status(): SessionStatus {
     return this.statusValue;
   }
 
+  /** Where this project's audio lives; the token is read at each request. */
   get assetServer(): AssetServer {
-    return { url: this.config.serverUrl, token: this.config.token || null };
+    const { serverUrl, project, accessToken } = this.config;
+    return {
+      url: `${serverUrl.replace(/\/+$/, "")}/projects/${project}`,
+      get token() {
+        return accessToken();
+      },
+    };
   }
 
-  get code(): string {
-    return joinCode(this.config.serverUrl, this.config.project);
+  get project(): string {
+    return this.config.project;
   }
 
   get awareness() {
@@ -136,6 +145,8 @@ export class CollabSession {
     // Tell the others we left right away instead of letting presence time out.
     this.awareness.setLocalState(null);
     this.provider.destroy();
+    // The document stays open as a local copy, which can be edited again.
+    setDocReadOnly(this.doc, false);
     void this.persistence?.destroy();
     this.listeners.clear();
   }

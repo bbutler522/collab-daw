@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { TempoMap } from "../project/tempo";
 import { type Peer, initials, peerPlayheadTick } from "./presence";
-import { PROJECT_ID, joinCode, newProjectId, parseJoinCode } from "./session";
 
 const peer = (playhead: Peer["playhead"], playheadAt = 0): Peer => ({
   clientId: 1,
@@ -10,24 +9,6 @@ const peer = (playhead: Peer["playhead"], playheadAt = 0): Peer => ({
   selection: null,
   playhead,
   playheadAt,
-});
-
-describe("join codes", () => {
-  it("round-trip server and project", () => {
-    const code = joinCode("wss://sync.example.com/", "abc_123");
-    expect(code).toBe("wss://sync.example.com#abc_123");
-    expect(parseJoinCode(` ${code} `)).toEqual({ serverUrl: "wss://sync.example.com", project: "abc_123" });
-  });
-
-  it("reject anything else", () => {
-    for (const bad of ["", "abc", "http://x#y", "ws://x#", "ws://x#../etc", "ws://x#a b"]) {
-      expect(parseJoinCode(bad)).toBeNull();
-    }
-  });
-
-  it("new project ids are valid on the server", () => {
-    for (let i = 0; i < 50; i++) expect(newProjectId()).toMatch(PROJECT_ID);
-  });
 });
 
 describe("presence", () => {

@@ -1,9 +1,10 @@
 # Architecture notes
 
 The full design is in the Collab DAW architecture doc (shared separately).
-This file records how milestones 1 to 5 implement it and what is
+This file records how milestones 1 to 7 implement it and what is
 deliberately deferred. Plugin hosting (milestone 5) has its own page:
-[plugins.md](plugins.md).
+[plugins.md](plugins.md), and deploying the backend has
+[deployment.md](deployment.md).
 
 ## Native, not browser
 
@@ -111,9 +112,9 @@ versions: Y.Map<id, Version>     name, createdAt, author, project (JSON string)
 ```
  desktop app A                    server/                      desktop app B
  Y.Doc ── HocuspocusProvider ──▶  Hocuspocus  ◀── provider ──  Y.Doc
-   │        (updates, awareness)   │ docs/<id>.ydoc               │
+   │        (updates, awareness)   │ Postgres (milestone 6)       │
    ▼                               │                              ▼
- daw-assets cache ── PUT ──▶  /assets/<sha256>  ── GET ──▶  daw-assets cache
+ daw-assets cache ── PUT ──▶  /projects/<id>/assets/<sha256> ──▶  daw-assets cache
                               (disk, or presigned R2/S3)
 ```
 
@@ -122,8 +123,9 @@ versions: Y.Map<id, Version>     name, createdAt, author, project (JSON string)
   changed: the UI re-renders from snapshots and sends each one to the engine
   whoever made the edit. A `y-indexeddb` copy per project keeps offline
   edits, which merge on reconnect.
-- **Sharing and joining.** Share connects the open document to a new random
-  project id. Join starts from an *empty* document and only fills in
+- **Sharing and joining.** Share connects the open document to a new
+  project (milestone 6: a row in Supabase; before, a random id). Opening a
+  shared project starts from an *empty* document and only fills in
   defaults if the server had nothing, so two copies of the initial tempo map
   never merge into one document.
 - **Presence.** Awareness carries `{ user: {name, color}, cursor: {tick,
@@ -145,8 +147,56 @@ versions: Y.Map<id, Version>     name, createdAt, author, project (JSON string)
   Transfers run in Rust (`ureq`), stream to disk and are hash-checked before
   a file appears in the cache.
 - **Server.** `server/` is Hocuspocus plus the asset endpoints on one port.
-  See `server/README.md` for configuration and what is still missing
-  (accounts and roles, Postgres update log, per-project asset access).
+  See `server/README.md` for configuration.
+
+## Accounts and access (milestone 6)
+
+```
+ desktop app ── supabase-js ──▶ Supabase Auth + PostgREST (RLS, functions)
+     │                                   │ projects, members, invites
+     │ access token                      ▼
+     └──── wss + HTTPS ──▶ sync server ──▶ Postgres (memberships, documents,
+                               │              asset index) as collab_sync
+                               └──▶ R2/S3 (presigned URLs)
+```
+
+- **Sign-in.** Supabase Auth with an emailed 6-digit code
+  (`signInWithOtp` + `verifyOtp`), typed into the app, so no password ever
+  passes through the webview and no deep link is needed yet. The first
+  sign-in creates the account and a `profiles` row. The session is stored
+  per Supabase URL and refreshes itself (`src/account/api.ts`).
+- **Schema** (`supabase/migrations`): `projects` (owner), `project_members`
+  (owner, editor, viewer), `project_invites` (only a SHA-256 of each code is
+  stored; codes expire within 30 days, can be limited to N uses and
+  revoked), `documents` + `document_updates`, and `project_assets`. Clients
+  read through row-level security and change things only through
+  security-definer functions (`create_project`, `create_invite`,
+  `accept_invite`, `set_member_role`, `remove_member`, `transfer_project`,
+  `list_members`, `list_my_projects`) that check the caller's role.
+  Clients can't read documents at all. The architecture doc's
+  commenter/listener roles collapse into one `viewer` for now.
+- **The sync server** verifies each connection's access token against the
+  project's JWKS (or legacy HS256 secret) and looks up the role. Viewers
+  get a read-only Hocuspocus connection: their updates are dropped, their
+  presence still relayed. Every 15 s it re-reads memberships for open
+  documents; a removed member's socket is closed (the reconnect is
+  refused) and someone whose role changed reconnects with the new scope.
+  The server connects as `collab_sync`, which can read memberships and
+  write documents and the asset index, nothing else.
+- **View only in the app.** `session.ts` learns the scope from the server
+  and marks the document read-only (`setDocReadOnly` in `project/doc.ts`):
+  a person's edits throw `ReadOnlyError`, shown as a message, and
+  background writes are skipped, so a viewer's screen never diverges.
+- **Documents in Postgres.** `PgDocStore` appends a Yjs update (the diff
+  against the state vector it stored last) on each debounced store and
+  folds the log into `documents.snapshot` every 100 updates.
+- **Assets per project.** Routes moved under `/projects/<id>/`. A project
+  reads a blob only if it's in `project_assets`, which happens when one of
+  its editors uploads the bytes: to disk through the server (hash-checked),
+  or to a per-project staging key in R2/S3 with a signed SHA-256 checksum,
+  which the server checks and moves to `assets/<sha256>` on `complete`.
+  Blobs are still stored once; a hash alone never grants access.
+  Downloads are 302s to 10-minute presigned URLs.
 
 ## Recording and media (milestone 3)
 
@@ -226,6 +276,55 @@ block to a hosted plugin's process through shared memory. Instrument
 plugins get the track's notes as events with sample offsets, and every
 plugin gets the transport (tempo, bar, beat, playing).
 
+## Live jamming (milestone 7)
+
+```
+ Ana's app                                                   Ben's app
+ input ─▶ FrameRing ─┐                                 ┌─▶ PlayoutRing ─▶ output
+ live track ─▶ FrameRing ─┤  daw-jam: Opus, 10 ms packets  │   (by device frame)
+                     └──▶ WebRTC data channel (P2P) ──▶┘
+          sync server: introductions, offers/answers, roles, TURN credentials
+```
+
+- **Monitor yourself, hear others delayed.** Nothing about your own sound
+  changes. Everyone else is laid into a playout ring at the device frame
+  where they should be heard: *tight* (the worst recent packet lateness
+  plus output latency and an 8 ms margin; for LAN or same-city players) or
+  *one bar behind* (a whole number of bars at the song's tempo, normally
+  one, so a part played in bar 4 lands on bar 5; works at any distance).
+- **What's sent.** The track you're playing live (the MIDI target, after
+  its inserts and fader) and, if you choose, your audio input. Each is its
+  own stream of 10 ms Opus packets (CELT low-delay, 128 kbit/s stereo),
+  stamped with when it was heard: the live track when it reached your
+  speakers, the input when you played it. Silence isn't sent.
+- **Clocks.** Every machine has a jam clock (microseconds since start).
+  Ping/pong on a reliable control channel gives each pair of players their
+  offset (the fastest of the last 16 round trips wins). The audio and input
+  callbacks publish `(frame, time)` pairs; the earliest per two-second
+  window maps frames to times and follows clock drift. Senders subtract
+  Opus's 2.5 ms look-ahead. A test with two real WebRTC peers in one
+  process measures every burst arriving within 0.1 ms of its target.
+- **Transport.** Play while jamming starts everyone together: the player
+  who pressed it picks a moment 150 ms plus the slowest round trip ahead,
+  and each engine starts at the exact device frame where that moment
+  reaches its speakers (`Command::PlayAt`). Stop stops everyone. Seeks and
+  tempo stay per person and through the document as before.
+- **Transport underneath.** WebRTC data channels via the `webrtc` crate
+  (0.21): audio on an unordered channel with no retransmits (a late packet
+  is useless), control on a reliable one. No trickle ICE: one offer and one
+  answer through the server. Whoever joins offers to everyone already
+  there, so offers never cross. A full mesh, fine for a handful of players.
+- **Roles.** Signaling rides on the project socket, so only members jam,
+  and the server attaches `canPlay` (owner or editor) to every introduction
+  and relayed signal. Viewers join as listeners: their app sends nothing and
+  everyone else drops audio from them anyway.
+- **Real-time safety.** The audio thread only touches atomics: the taps and
+  the playout ring are fixed arrays of `AtomicU32`, and the playout ring is
+  read-and-cleared as it plays. Encoding, decoding and networking run on
+  the jam session's own threads.
+- **Recording during a jam** is unchanged: each player records their own
+  input at full quality and takes reach everyone through the project.
+
 ## Deliberately simple so far
 
 | Area | Now | Later |
@@ -239,9 +338,14 @@ plugin gets the transport (tempo, bar, beat, playing).
 | Input sample rate | Must match the output's | Resample input, or choose one device rate for both |
 | Loop and punch ranges | Punch in/out by hand while playing | Loop recording with takes, punch range |
 | Large takes | Raw take read back once to encode | Encode while recording |
-| Auth | One shared server token | Supabase accounts, project roles |
-| Server storage | One state file per project | Postgres update log with snapshots |
-| Shared transport | Everyone plays independently; others' playheads are shown | Optional follow mode |
+| Sign-in | Emailed code | Google and Apple through the system browser and `collabdaw://auth` |
+| Roles | Owner, editor, viewer | Commenter; per-track permissions |
+| Sync server | One instance; tokens checked at connect, memberships every 15 s | Redis extension for several instances |
+| Storage | No quotas; unreferenced blobs kept | Quotas per project, cleanup after 30 days |
+| Shared transport | Everyone plays independently, except in a jam (play and stop are shared) | Optional follow mode outside jams |
+| Jam network | Full mesh, no trickle ICE, fixed 128 kbit/s | SFU for bigger groups, trickle ICE, bitrate adaptation |
+| Jam resampling | Linear, per 10 ms packet (monitoring only) | Windowed sinc |
+| Jam sources | The live instrument track and the raw input | Input through the armed track's inserts (needs software monitoring) |
 | Project files | JSON snapshot (no edit history) | Yjs updates, with history |
 | Plugin delay compensation | None: plugins report latency, it isn't compensated yet | Computed per path |
 | Plugin I/O | Stereo in, stereo out; no sidechain | Sidechain and multi-out instruments |

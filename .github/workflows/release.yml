@@ -196,6 +196,11 @@ jobs:
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          # Where the app finds its backend (docs/deployment.md). Unset, it
+          # falls back to a local Supabase and sync server.
+          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_KEY: ${{ vars.VITE_SUPABASE_KEY }}
+          VITE_SYNC_URL: ${{ vars.VITE_SYNC_URL }}
         with:
           projectPath: apps/desktop
           tauriScript: npm run tauri

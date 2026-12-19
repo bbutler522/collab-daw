@@ -7,26 +7,70 @@ export interface S3Config {
   region: string;
   accessKeyId?: string;
   secretAccessKey?: string;
-  /** Prefix for object keys, e.g. "assets/". */
+  /** Prefix for stored blobs, e.g. "assets/". Keys are `<prefix><sha256>`. */
   prefix: string;
+  /**
+   * Prefix for uploads that haven't been checked in yet:
+   * `<uploadPrefix><project>/<sha256>`. Give it a lifecycle rule that
+   * deletes objects after a day, for uploads that never completed.
+   */
+  uploadPrefix: string;
+}
+
+import type { JamConfig } from "./jam.js";
+
+export interface AuthConfig {
+  /**
+   * The Supabase project URL, e.g. https://abcd.supabase.co or
+   * http://127.0.0.1:54321. Tokens must be issued by `<url>/auth/v1`, and
+   * asymmetric signing keys are fetched from its JWKS endpoint.
+   */
+  supabaseUrl: string;
+  /**
+   * The legacy shared JWT secret, for projects that still sign tokens with
+   * HS256. Unset means only asymmetric (JWKS) tokens are accepted.
+   */
+  jwtSecret: string | null;
 }
 
 export interface Config {
   host: string;
   port: number;
-  /** Where documents (and, without S3, assets) are stored on disk. */
+  /** Postgres connection string: documents, memberships, the asset index. */
+  databaseUrl: string;
+  auth: AuthConfig;
+  /** Without S3, assets are stored on disk here. */
   dataDir: string;
-  /**
-   * Shared secret clients must present. Unset means anyone who can reach
-   * the server can join any project, which is only for local development.
-   * Real accounts and per-project roles replace this later.
-   */
-  token: string | null;
   /** Largest asset accepted, in bytes. */
   maxAssetBytes: number;
   /** Object storage for assets; null stores them in dataDir. */
   s3: S3Config | null;
+  /**
+   * How often open connections are checked against current memberships,
+   * so removing someone or changing their role takes effect without
+   * waiting for them to reconnect.
+   */
+  accessRecheckMs: number;
+  /** Fold a document's update log into its snapshot after this many updates. */
+  compactAfter: number;
+  /** STUN and TURN servers handed to jam players. */
+  jam: JamConfig;
   quiet: boolean;
+}
+
+export class ConfigError extends Error {}
+
+function required(env: NodeJS.ProcessEnv, name: string): string {
+  const value = env[name];
+  if (!value) throw new ConfigError(`${name} is required (see server/README.md)`);
+  return value;
+}
+
+function list(value: string): string[] {
+  return value
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
 }
 
 export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Config {
@@ -38,15 +82,31 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Config {
         accessKeyId: env.S3_ACCESS_KEY_ID || undefined,
         secretAccessKey: env.S3_SECRET_ACCESS_KEY || undefined,
         prefix: env.S3_PREFIX ?? "assets/",
+        uploadPrefix: env.S3_UPLOAD_PREFIX ?? "uploads/",
       }
     : null;
+  if (s3 && s3.uploadPrefix.startsWith(s3.prefix)) {
+    throw new ConfigError("S3_UPLOAD_PREFIX must not be inside S3_PREFIX");
+  }
   return {
     host: env.HOST || "0.0.0.0",
     port: Number(env.PORT || 1234),
+    databaseUrl: required(env, "DATABASE_URL"),
+    auth: {
+      supabaseUrl: required(env, "SUPABASE_URL").replace(/\/+$/, ""),
+      jwtSecret: env.SUPABASE_JWT_SECRET || null,
+    },
     dataDir: env.DATA_DIR || "./data",
-    token: env.COLLAB_TOKEN || null,
     maxAssetBytes: Number(env.MAX_ASSET_BYTES || 2 * 1024 ** 3),
     s3,
+    accessRecheckMs: Number(env.ACCESS_RECHECK_MS || 15_000),
+    compactAfter: Number(env.COMPACT_AFTER || 100),
+    jam: {
+      stunUrls: list(env.STUN_URLS ?? "stun:stun.l.google.com:19302"),
+      turnUrls: list(env.TURN_URLS ?? ""),
+      turnSecret: env.TURN_SECRET || null,
+      turnTtlSeconds: Number(env.TURN_TTL_SECONDS || 12 * 3600),
+    },
     quiet: env.QUIET === "1",
   };
 }

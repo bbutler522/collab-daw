@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@hocuspocus/provider": "^4.11.0",
+    "@supabase/supabase-js": "^2.120.1",
     "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-dialog": "^2.9.0",
     "react": "^19.3.1",
