@@ -208,6 +208,10 @@ struct UploadTarget {
     url: Option<String>,
     #[serde(default)]
     headers: BTreeMap<String, String>,
+    /// Object storage: POST here once the PUT is done, so the server checks
+    /// the upload in.
+    #[serde(default)]
+    complete: Option<String>,
 }
 
 /// Whether an upload sent bytes or found the asset already stored.
@@ -217,18 +221,19 @@ pub enum Uploaded {
     AlreadyStored,
 }
 
-/// Talks to a sync server's `/assets` endpoints.
+/// Talks to a sync server's asset endpoints for one project.
 #[derive(Clone)]
 pub struct AssetClient {
     agent: ureq::Agent,
-    /// e.g. `http://localhost:1234` (no trailing slash).
+    /// The project's asset base, e.g. `http://localhost:1234/projects/<id>`
+    /// (no trailing slash); requests go to `<base>/assets/<sha256>`.
     base: String,
     token: Option<String>,
 }
 
 impl AssetClient {
-    /// `base` is the server's HTTP URL; a `ws://`/`wss://` URL is accepted
-    /// and converted, so the UI can pass the sync URL as is.
+    /// `base` is the project's asset base URL; a `ws://`/`wss://` URL is
+    /// accepted and converted. `token` is the signed-in user's access token.
     pub fn new(base: &str, token: Option<String>) -> Self {
         let base = base.trim_end_matches('/');
         let base = if let Some(rest) = base.strip_prefix("ws://") {
@@ -312,6 +317,13 @@ impl AssetClient {
             }
         }
         Self::check(put.send(File::open(&path)?)?)?;
+        if let Some(complete) = target.complete {
+            let mut req = self.agent.post(self.url(&complete));
+            if let Some(auth) = self.auth() {
+                req = req.header("authorization", auth);
+            }
+            Self::check(req.send_empty()?)?;
+        }
         Ok(Uploaded::Sent)
     }
 

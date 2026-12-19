@@ -87,10 +87,13 @@ struct FakeServer {
 
 fn fake_server() -> FakeServer {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("ws://{}", listener.local_addr().unwrap());
+    // A project-scoped base, as the app passes it.
+    let url = format!("ws://{}/projects/p1", listener.local_addr().unwrap());
     let store: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Default::default();
     let auth_seen: Arc<Mutex<Vec<Option<String>>>> = Default::default();
     let (store2, auth2) = (store.clone(), auth_seen.clone());
+    // Uploads land here until the client completes them, like object storage.
+    let staged: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Default::default();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
@@ -121,26 +124,39 @@ fn fake_server() -> FakeServer {
             auth2.lock().unwrap().push(auth);
             let mut body = vec![0; len];
             reader.read_exact(&mut body).unwrap();
-            let id = path
-                .trim_start_matches("/assets/")
-                .trim_end_matches("/upload")
-                .to_owned();
-            let (status, out): (&str, Vec<u8>) = match method.as_str() {
-                "POST" if store2.lock().unwrap().contains_key(&id) => {
+            let Some(rest) = path.strip_prefix("/projects/p1/assets/") else {
+                write!(
+                    stream,
+                    "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                )
+                .unwrap();
+                continue;
+            };
+            let (id, action) = rest.split_once('/').unwrap_or((rest, ""));
+            let id = id.to_owned();
+            let (status, out): (&str, Vec<u8>) = match (method.as_str(), action) {
+                ("POST", "upload") if store2.lock().unwrap().contains_key(&id) => {
                     ("200 OK", br#"{"exists":true}"#.to_vec())
                 }
-                "POST" => (
+                ("POST", "upload") => (
                     "200 OK",
                     format!(
-                        r#"{{"exists":false,"url":"/assets/{id}","method":"PUT","headers":{{}}}}"#
+                        r#"{{"exists":false,"url":"/assets/{id}","method":"PUT","headers":{{}},"complete":"/assets/{id}/complete"}}"#
                     )
                     .into_bytes(),
                 ),
-                "PUT" => {
-                    store2.lock().unwrap().insert(id, body);
-                    ("201 Created", b"{}".to_vec())
+                ("PUT", "") => {
+                    staged.lock().unwrap().insert(id, body);
+                    ("200 OK", b"{}".to_vec())
                 }
-                "GET" => match store2.lock().unwrap().get(&id) {
+                ("POST", "complete") => match staged.lock().unwrap().remove(&id) {
+                    Some(b) => {
+                        store2.lock().unwrap().insert(id, b);
+                        ("200 OK", b"{}".to_vec())
+                    }
+                    None => ("409 Conflict", b"{}".to_vec()),
+                },
+                ("GET", "") => match store2.lock().unwrap().get(&id) {
                     Some(b) => ("200 OK", b.clone()),
                     None => ("404 Not Found", b"{}".to_vec()),
                 },

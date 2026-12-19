@@ -1,26 +1,36 @@
-// HTTP endpoints for audio assets, served on the same port as the sync
-// socket:
+// HTTP endpoints for a project's blobs (audio, waveform peaks, plugin
+// state), served on the same port as the sync socket. Every route is under
+// the project, and every request needs `Authorization: Bearer <Supabase
+// access token>` from a member of it:
 //
-//   POST /assets/<sha256>/upload   { size } -> { exists: true }
-//                                            | { exists: false, url, method, headers }
-//   PUT  /assets/<sha256>          raw bytes (only when assets live on this server)
-//   GET  /assets/<sha256>          the bytes, or a redirect to object storage
-//   HEAD /assets/<sha256>
+//   POST /projects/<id>/assets/<sha256>/upload    editors  { size }
+//        -> { exists: true }
+//         | { exists: false, url, method, headers, complete? }
+//   PUT  /projects/<id>/assets/<sha256>            editors  raw bytes (disk storage only)
+//   POST /projects/<id>/assets/<sha256>/complete   editors  (object storage only)
+//   GET  /projects/<id>/assets/<sha256>            members  the bytes, or a redirect
+//   HEAD /projects/<id>/assets/<sha256>            members
 //   GET  /health
 //
-// Every /assets request needs `Authorization: Bearer <token>` when the
-// server has a token.
+// A project can read a blob once one of its editors has uploaded it: the
+// upload is checked against the hash and then recorded in the project's
+// asset index. Blobs are still stored once, however many projects use
+// them, but knowing a hash is never enough to read it.
 
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { type BlobStore, FsBlobStore, HashMismatchError, TooLargeError } from "./blobStore.js";
-import { isSha256 } from "./names.js";
+import { AuthError, type Authenticator, bearer } from "./auth.js";
+import { type BlobStore, FsBlobStore, HashMismatchError, S3BlobStore, TooLargeError } from "./blobStore.js";
+import { type Access, type AssetIndex, canEdit } from "./db.js";
+import { isProjectId, isSha256 } from "./names.js";
 
 export interface AssetRouteOptions {
   blobs: BlobStore;
-  token: string | null;
+  authenticate: Authenticator;
+  access: Access;
+  index: AssetIndex;
 }
 
-const ROUTE = /^\/assets\/([^/]+)(\/upload)?$/;
+const ROUTE = /^\/projects\/([^/]+)\/assets\/([^/]+)(\/upload|\/complete)?$/;
 
 function send(res: ServerResponse, status: number, body?: unknown) {
   if (body === undefined) {
@@ -40,11 +50,6 @@ async function readJson(req: IncomingMessage, limit = 16 * 1024): Promise<unknow
   return text ? JSON.parse(text) : {};
 }
 
-export function authorized(header: string | undefined, token: string | null): boolean {
-  if (token === null) return true;
-  return header === `Bearer ${token}`;
-}
-
 /**
  * Handles the request if it is one of ours and returns true; returns false
  * so the caller can fall through to its default response.
@@ -52,7 +57,7 @@ export function authorized(header: string | undefined, token: string | null): bo
 export async function handleAssetRequest(
   req: IncomingMessage,
   res: ServerResponse,
-  { blobs, token }: AssetRouteOptions,
+  { blobs, authenticate, access, index }: AssetRouteOptions,
 ): Promise<boolean> {
   const url = new URL(req.url ?? "/", "http://localhost");
   if (url.pathname === "/health") {
@@ -61,19 +66,37 @@ export async function handleAssetRequest(
   }
   const match = ROUTE.exec(url.pathname);
   if (!match) return false;
-
-  if (!authorized(req.headers.authorization, token)) {
-    send(res, 401, { error: "unauthorized" });
-    return true;
-  }
-  const [, sha256, upload] = match;
-  if (!isSha256(sha256)) {
-    send(res, 400, { error: "asset ids are lowercase hex SHA-256" });
-    return true;
-  }
+  const [, projectId, sha256, action] = match;
 
   try {
-    if (upload) {
+    let user;
+    try {
+      user = await authenticate(bearer(req.headers.authorization));
+    } catch (e) {
+      if (!(e instanceof AuthError)) throw e;
+      send(res, 401, { error: e.message });
+      return true;
+    }
+    if (!isProjectId(projectId)) {
+      send(res, 400, { error: "project ids are uuids" });
+      return true;
+    }
+    if (!isSha256(sha256)) {
+      send(res, 400, { error: "asset ids are lowercase hex SHA-256" });
+      return true;
+    }
+    const role = await access.role(projectId, user.id);
+    if (!role) {
+      send(res, 403, { error: "you are not a member of this project" });
+      return true;
+    }
+    const writing = action !== undefined || req.method === "PUT";
+    if (writing && !canEdit(role)) {
+      send(res, 403, { error: "viewers can't upload" });
+      return true;
+    }
+
+    if (action === "/upload") {
       if (req.method !== "POST") return send(res, 405), true;
       const body = (await readJson(req)) as { size?: unknown };
       const size = Number(body.size);
@@ -81,32 +104,47 @@ export async function handleAssetRequest(
         send(res, 400, { error: "size (bytes) is required" });
         return true;
       }
-      if (await blobs.exists(sha256)) {
+      if (await index.has(projectId, sha256)) {
         send(res, 200, { exists: true });
         return true;
       }
-      send(res, 200, { exists: false, ...(await blobs.uploadTarget(sha256, size)) });
+      send(res, 200, { exists: false, ...(await blobs.uploadTarget(projectId, sha256, size)) });
+      return true;
+    }
+
+    if (action === "/complete") {
+      if (req.method !== "POST") return send(res, 405), true;
+      if (!(blobs instanceof S3BlobStore)) return send(res, 404), true;
+      req.resume();
+      const size = await blobs.completeUpload(projectId, sha256);
+      if (size === null) {
+        // Already checked in (a retried request) is fine.
+        if (await index.has(projectId, sha256)) return send(res, 200, { stored: true }), true;
+        send(res, 409, { error: "nothing was uploaded for this asset" });
+        return true;
+      }
+      await index.add(projectId, sha256, size, user.id);
+      send(res, 200, { stored: true });
       return true;
     }
 
     switch (req.method) {
       case "PUT": {
         if (!(blobs instanceof FsBlobStore)) {
-          send(res, 405, { error: "upload to the URL from POST /assets/<sha256>/upload" });
+          send(res, 405, { error: "upload to the URL from POST .../upload" });
           return true;
         }
-        if (await blobs.exists(sha256)) {
-          // Already stored; drain and accept. Content addressing makes this safe.
-          req.resume();
-          send(res, 200, { stored: true });
-          return true;
-        }
-        await blobs.write(sha256, req);
+        const size = await blobs.receive(sha256, req);
+        await index.add(projectId, sha256, size, user.id);
         send(res, 201, { stored: true });
         return true;
       }
       case "GET":
       case "HEAD": {
+        if (!(await index.has(projectId, sha256))) {
+          send(res, 404, { error: "not found" });
+          return true;
+        }
         if (blobs instanceof FsBlobStore) {
           if (!(await blobs.exists(sha256))) return send(res, 404, { error: "not found" }), true;
           res.writeHead(200, {
@@ -121,7 +159,7 @@ export async function handleAssetRequest(
         }
         const location = await blobs.downloadUrl(sha256);
         if (!location) return send(res, 404, { error: "not found" }), true;
-        res.writeHead(302, { location }).end();
+        res.writeHead(302, { location, "cache-control": "no-store" }).end();
         return true;
       }
       default:

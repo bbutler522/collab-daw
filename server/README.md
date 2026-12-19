@@ -4,60 +4,125 @@ One small Node service that does two jobs:
 
 1. **Relays project documents.** A [Hocuspocus](https://tiptap.dev/docs/hocuspocus)
    server speaking the y-websocket protocol. Each shared project is one Yjs
-   document named by its project id. The server fans out updates and
-   presence (Yjs awareness) to everyone in the project and stores the
-   document, so a project survives everyone leaving. It never interprets the
-   song.
-2. **Stores audio by SHA-256.** Clients upload each file once and download
-   files they don't have. Bytes are checked against their hash on the way in.
+   document named by its project id (the `projects.id` uuid in Supabase).
+   The server fans out updates and presence (Yjs awareness) to everyone in
+   the project and stores the document in Postgres, so a project survives
+   everyone leaving. It never interprets the song.
+2. **Stores blobs by SHA-256** (audio, waveform peaks, plugin state).
+   Clients upload each file once and download files they don't have. Bytes
+   are checked against their hash on the way in.
 
-## Run
+Accounts, projects, members and invites live in Supabase
+([supabase/migrations](../supabase/migrations)). The desktop app talks to
+Supabase directly for those; this server only reads memberships.
+
+## Who may do what
+
+Every WebSocket connection and every asset request carries the user's
+Supabase access token. The server checks its signature (the project's JWKS
+keys, or the legacy HS256 secret if configured), issuer, audience and
+expiry, then looks up the user's role in that project:
+
+| Role | Document | Presence | Download assets | Upload assets |
+| --- | --- | --- | --- | --- |
+| owner | read and write | yes | yes | yes |
+| editor | read and write | yes | yes | yes |
+| viewer | read only (updates dropped) | yes | yes | no |
+| anyone else | refused | | | |
+
+Open connections are re-checked every `ACCESS_RECHECK_MS`: someone removed
+from a project is disconnected and refused on reconnect, and someone whose
+role changes reconnects with the new one.
+
+## Run locally
+
+You need Docker and the [Supabase CLI](https://supabase.com/docs/guides/local-development).
+From the repository root:
 
 ```sh
+supabase start            # Postgres, Auth and a mail catcher (http://127.0.0.1:54324)
+cd server
 npm install
-npm run dev                 # development, restarts on change
-npm run build && npm start  # production
+cp .env.example .env      # local defaults; nothing to change
+npm run dev               # ws://localhost:1234, restarts on change
 ```
+
+`supabase start` applies the migrations. After changing them, run
+`supabase db reset`. Sign-in codes sent by the local stack show up in the
+mail catcher at http://127.0.0.1:54324.
+
+## Configuration
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
+| `DATABASE_URL` | required | Postgres connection string. Locally `postgresql://postgres:postgres@127.0.0.1:54322/postgres?options=-c%20role%3Dcollab_sync` (runs as the least-privileged `collab_sync` role) |
+| `SUPABASE_URL` | required | e.g. `https://<ref>.supabase.co`, or `http://127.0.0.1:54321` locally. Tokens must come from `<url>/auth/v1` |
+| `SUPABASE_JWT_SECRET` | unset | Only for projects still signing tokens with the legacy HS256 secret |
 | `PORT` | `1234` | HTTP and WebSocket port |
 | `HOST` | `0.0.0.0` | Bind address |
-| `DATA_DIR` | `./data` | Documents (`docs/`) and, without S3, assets (`assets/`) |
-| `COLLAB_TOKEN` | unset | Shared secret every client must send. **Unset means anyone who can reach the server can join any project.** Set it for anything beyond local development. |
-| `MAX_ASSET_BYTES` | 2 GiB | Largest audio file accepted |
-| `S3_BUCKET` | unset | Store assets in S3-compatible storage instead of `DATA_DIR` |
+| `DATA_DIR` | `./data` | Assets on disk, when S3 isn't configured |
+| `MAX_ASSET_BYTES` | 2 GiB | Largest blob accepted |
+| `S3_BUCKET` | unset | Store blobs in S3-compatible storage (R2, S3) instead of `DATA_DIR` |
 | `S3_ENDPOINT` | AWS | For Cloudflare R2: `https://<account-id>.r2.cloudflarestorage.com` |
 | `S3_REGION` | `auto` | |
 | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | | Bucket credentials (or the SDK's usual sources) |
-| `S3_PREFIX` | `assets/` | Key prefix; keys are `<prefix><sha256>` |
+| `S3_PREFIX` | `assets/` | Where checked-in blobs live: `<prefix><sha256>` |
+| `S3_UPLOAD_PREFIX` | `uploads/` | Where uploads wait to be checked in: `<prefix><project>/<sha256>` |
+| `ACCESS_RECHECK_MS` | `15000` | How often open connections are re-checked against memberships |
+| `COMPACT_AFTER` | `100` | Fold a document's update log into its snapshot after this many updates |
 
-Put it behind TLS (a reverse proxy, or a platform that terminates it) and
-give clients the `wss://` URL.
+For a real deployment, see [docs/deployment.md](../docs/deployment.md).
 
 ## Asset API
 
-All `/assets` requests need `Authorization: Bearer <COLLAB_TOKEN>` when a
-token is set.
+All under the project, all with `Authorization: Bearer <access token>`.
 
-| Request | Response |
-| --- | --- |
-| `POST /assets/<sha256>/upload` `{ "size": n }` | `{ "exists": true }`, or `{ "exists": false, "url", "method": "PUT", "headers" }` |
-| `PUT <url>` with the bytes and `headers` | 201. With S3 the URL is presigned and pins the SHA-256, so the bucket rejects other bytes |
-| `GET /assets/<sha256>` | The bytes, or a 302 to a presigned object-storage URL |
-| `GET /health` | `{ "ok": true }` |
+| Request | Who | Response |
+| --- | --- | --- |
+| `POST /projects/<id>/assets/<sha256>/upload` `{ "size": n }` | editors | `{ "exists": true }` if the project already has it, else `{ "exists": false, "url", "method": "PUT", "headers", "complete"? }` |
+| `PUT <url>` with the bytes and `headers` | editors | With disk storage the URL is this server's and the upload counts once it returns. With S3 it is presigned for a staging key and pins the SHA-256, so the bucket rejects other bytes |
+| `POST /projects/<id>/assets/<sha256>/complete` | editors | S3 only: the server checks the staged object (hashing it itself if the store doesn't report the checksum), moves it to `<S3_PREFIX><sha256>` and adds it to the project |
+| `GET /projects/<id>/assets/<sha256>` | members | The bytes, or a 302 to a presigned URL valid for 10 minutes |
+| `GET /health` | anyone | `{ "ok": true }` |
+
+A blob is stored once however many projects use it, but a project can only
+read blobs one of its editors uploaded. Knowing a hash is not enough: even
+when the blob is already stored, a project that doesn't have it must upload
+the bytes, which proves the uploader has the file.
 
 The desktop app's client is `crates/daw-assets`; it hashes every download
 before using it.
 
+## Documents in Postgres
+
+`public.documents` holds one compacted snapshot per project and
+`public.document_updates` the Yjs updates stored since. Each store appends
+only what changed since the last one; after `COMPACT_AFTER` updates the log
+is folded into the snapshot in one transaction.
+
+## Tests
+
+```sh
+supabase start   # or: supabase db start (Postgres only)
+npm test
+```
+
+The tests run against that Postgres (override with `DATABASE_URL`), as the
+`collab_sync` role. To include the S3 tests, run an S3-compatible store and
+point `S3_TEST_ENDPOINT` at it, as CI does:
+
+```sh
+docker run -d -p 7070:7070 -e ROOT_ACCESS_KEY=testkey -e ROOT_SECRET_KEY=testsecret123 \
+  -v /tmp/s3data:/data versity/versitygw posix /data
+S3_TEST_ENDPOINT=http://127.0.0.1:7070 npm test
+```
+
 ## Not yet
 
-- **Accounts and roles.** One shared token for the whole server. Supabase
-  sign-in, per-project membership and read-only roles replace it, as in the
-  architecture doc.
-- **Postgres update log.** Documents are stored as one state file each
-  (`src/docStore.ts`). The `DocStore` interface is where Postgres goes.
-- **Asset access per project.** Anyone with the token can fetch any asset
-  whose hash they know.
-- The S3 path is covered by a presigning test but has not been run against a
-  real R2 bucket yet.
+- **One instance per deployment.** Hocuspocus keeps open documents in
+  memory, so two instances would each hold their own copy. Scaling out
+  needs its Redis extension (and sticky routing per project).
+- **Tokens are checked when a connection opens.** A connection stays open
+  after its token expires; membership is what's re-checked. Signing out
+  closes the app's connection.
+- **Storage quotas and cleanup** of blobs no project references.

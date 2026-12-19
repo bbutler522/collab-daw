@@ -108,11 +108,45 @@ function childMap<T = Y.Map<unknown>>(parent: Y.Map<unknown>, key: string): Y.Ma
   return m as Y.Map<T>;
 }
 
+// ------------------------------------------------------------ read-only
+//
+// Someone with the viewer role in a shared project gets a read-only
+// connection: the server drops their edits. So that their screen never
+// shows changes nobody else sees, writes to a read-only document are
+// refused here. A person's own edit throws ReadOnlyError, which the app
+// turns into a message; background writes (waveform keys, plugin state
+// that follows an open editor) are silently skipped.
+
+const readOnlyDocs = new WeakSet<Y.Doc>();
+
+export class ReadOnlyError extends Error {
+  constructor() {
+    super("You can view this project but not edit it.");
+    this.name = "ReadOnlyError";
+  }
+}
+
+export function setDocReadOnly(doc: Y.Doc, readOnly: boolean) {
+  if (readOnly) readOnlyDocs.add(doc);
+  else readOnlyDocs.delete(doc);
+}
+
+export const isDocReadOnly = (doc: Y.Doc) => readOnlyDocs.has(doc);
+
+/** `doc.transact`, unless the document is read-only. */
+function write(doc: Y.Doc, fn: () => void, origin: unknown = LOCAL_ORIGIN, byUser = origin === LOCAL_ORIGIN) {
+  if (readOnlyDocs.has(doc)) {
+    if (byUser) throw new ReadOnlyError();
+    return;
+  }
+  doc.transact(fn, origin);
+}
+
 function edit<T>(doc: Y.Doc, fn: () => T): T {
   let result!: T;
-  doc.transact(() => {
+  write(doc, () => {
     result = fn();
-  }, LOCAL_ORIGIN);
+  });
   return result;
 }
 
@@ -467,7 +501,7 @@ export function setPluginParams(
   values: Record<string, number>,
   origin: string = LOCAL_ORIGIN,
 ) {
-  doc.transact(() => {
+  write(doc, () => {
     const m = slotMap(doc, at);
     if (!m) return;
     const params = childMap<number>(m, "params");
@@ -488,7 +522,7 @@ export function setPluginState(
   params: Record<string, number>,
   origin: string = LOCAL_ORIGIN,
 ) {
-  doc.transact(() => {
+  write(doc, () => {
     const m = slotMap(doc, at);
     if (!m) return;
     if (m.get("stateKey") !== stateKey) m.set("stateKey", stateKey);
@@ -526,7 +560,7 @@ export function setFreeze(
   freeze: { asset: Asset; throughInsert: Id | null; hash: string } | null,
   origin: string = LOCAL_ORIGIN,
 ) {
-  doc.transact(() => {
+  write(doc, () => {
     const t = tracks(doc).get(trackId);
     if (!t) return;
     const old = t.get("freeze");
@@ -632,12 +666,12 @@ export function saveVersion(doc: Y.Doc, name: string, author: string): Id {
     author,
     project: JSON.stringify(docToJSON(doc)),
   };
-  doc.transact(() => versions(doc).set(id, version));
+  write(doc, () => versions(doc).set(id, version), null, true);
   return id;
 }
 
 export function deleteVersion(doc: Y.Doc, id: Id) {
-  doc.transact(() => versions(doc).delete(id));
+  write(doc, () => versions(doc).delete(id), null, true);
 }
 
 /** The project a version holds, migrated to the current schema. */
@@ -694,7 +728,7 @@ export function addAsset(doc: Y.Doc, asset: Asset) {
 
 /** Records where an asset's waveform is stored, if nobody has yet. */
 export function setAssetPeaksKey(doc: Y.Doc, sha256: Id, peaksKey: string) {
-  doc.transact(() => {
+  write(doc, () => {
     const a = assets(doc).get(sha256);
     if (a && !a.peaksKey) assets(doc).set(sha256, { ...a, peaksKey });
   }, BACKGROUND_ORIGIN);

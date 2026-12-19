@@ -6,3 +6,5 @@ dist/
 apps/desktop/src-tauri/gen/
 third_party/
 apps/desktop/src-tauri/binaries/
+.env.local
+.env.*.local

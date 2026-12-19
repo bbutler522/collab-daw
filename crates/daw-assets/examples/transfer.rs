@@ -1,11 +1,11 @@
 //! Moves audio through a sync server by hand, for checking a deployment:
 //!
 //! ```sh
-//! cargo run -p daw-assets --example transfer -- upload ws://localhost:1234 song.wav
-//! cargo run -p daw-assets --example transfer -- download ws://localhost:1234 <sha256> out-dir
+//! cargo run -p daw-assets --example transfer -- upload ws://localhost:1234/projects/<id> song.wav
+//! cargo run -p daw-assets --example transfer -- download ws://localhost:1234/projects/<id> <sha256> out-dir
 //! ```
 //!
-//! Set `COLLAB_TOKEN` if the server has a token.
+//! Set `COLLAB_TOKEN` to a project member's Supabase access token.
 
 use daw_assets::{AssetCache, AssetClient};
 use std::path::Path;

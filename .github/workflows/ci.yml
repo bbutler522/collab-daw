@@ -68,11 +68,18 @@ jobs:
       - run: npm test
       - run: npx vite build
 
+  # The sync server against a real Postgres with the Supabase migrations
+  # applied (supabase db start) and a real S3-compatible store (Versity S3
+  # Gateway), so access rules, document storage and presigned uploads are
+  # tested end to end.
   server:
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: server
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:54322/postgres
+      S3_TEST_ENDPOINT: http://127.0.0.1:7070
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -80,6 +87,17 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: server/package-lock.json
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+      - name: Postgres with the migrations
+        working-directory: .
+        run: supabase db start
+      - name: S3-compatible store
+        run: |
+          mkdir -p /tmp/s3data
+          docker run -d --name s3 -p 7070:7070 -e ROOT_ACCESS_KEY=testkey -e ROOT_SECRET_KEY=testsecret123 \
+            -v /tmp/s3data:/data versity/versitygw:latest posix /data
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
