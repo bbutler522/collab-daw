@@ -100,6 +100,23 @@ S3_SECRET_ACCESS_KEY=<r2 secret>
   pending document writes first.
 - Logs: it prints failures only (`QUIET=1` also hides the start banner).
 
+### TURN for live jamming (optional)
+
+Jam audio goes directly between players. Most home connections manage
+that through STUN, but some networks (strict NATs, many offices and
+mobile hotspots) need a relay. Run [coturn](https://github.com/coturn/coturn)
+on a small VM near your players with `use-auth-secret` and a
+`static-auth-secret`, open UDP 3478 (and TCP 5349 for `turns:`), then set:
+
+```sh
+TURN_URLS=turn:turn.example.com:3478,turns:turn.example.com:5349
+TURN_SECRET=<the static-auth-secret>
+```
+
+The server hands each player credentials that expire after 12 hours
+(`TURN_TTL_SECONDS`). Relayed jam audio costs about 130 kbit/s per player
+per listener each way; only players who can't connect directly use it.
+
 On Fly.io, for example: `fly launch --dockerfile server/Dockerfile`, set
 the variables with `fly secrets set`, keep `min_machines_running = 1` and a
 single machine.
@@ -130,6 +147,9 @@ build elsewhere under *Share > Servers*.
 4. In R2, imported audio appears under `assets/` and nothing lingers in
    `uploads/`.
 5. In Supabase, `documents` and `document_updates` fill as you edit.
+6. Both machines open *Jam* and join. Each shows the other as *Connected*
+   with a round trip time; play notes on one and the other hears them.
+   Try it from two different networks too, to check STUN (or TURN).
 
 ## Costs to watch
 

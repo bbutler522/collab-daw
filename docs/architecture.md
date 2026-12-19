@@ -1,7 +1,7 @@
 # Architecture notes
 
 The full design is in the Collab DAW architecture doc (shared separately).
-This file records how milestones 1 to 6 implement it and what is
+This file records how milestones 1 to 7 implement it and what is
 deliberately deferred. Plugin hosting (milestone 5) has its own page:
 [plugins.md](plugins.md), and deploying the backend has
 [deployment.md](deployment.md).
@@ -276,6 +276,55 @@ block to a hosted plugin's process through shared memory. Instrument
 plugins get the track's notes as events with sample offsets, and every
 plugin gets the transport (tempo, bar, beat, playing).
 
+## Live jamming (milestone 7)
+
+```
+ Ana's app                                                   Ben's app
+ input ─▶ FrameRing ─┐                                 ┌─▶ PlayoutRing ─▶ output
+ live track ─▶ FrameRing ─┤  daw-jam: Opus, 10 ms packets  │   (by device frame)
+                     └──▶ WebRTC data channel (P2P) ──▶┘
+          sync server: introductions, offers/answers, roles, TURN credentials
+```
+
+- **Monitor yourself, hear others delayed.** Nothing about your own sound
+  changes. Everyone else is laid into a playout ring at the device frame
+  where they should be heard: *tight* (the worst recent packet lateness
+  plus output latency and an 8 ms margin; for LAN or same-city players) or
+  *one bar behind* (a whole number of bars at the song's tempo, normally
+  one, so a part played in bar 4 lands on bar 5; works at any distance).
+- **What's sent.** The track you're playing live (the MIDI target, after
+  its inserts and fader) and, if you choose, your audio input. Each is its
+  own stream of 10 ms Opus packets (CELT low-delay, 128 kbit/s stereo),
+  stamped with when it was heard: the live track when it reached your
+  speakers, the input when you played it. Silence isn't sent.
+- **Clocks.** Every machine has a jam clock (microseconds since start).
+  Ping/pong on a reliable control channel gives each pair of players their
+  offset (the fastest of the last 16 round trips wins). The audio and input
+  callbacks publish `(frame, time)` pairs; the earliest per two-second
+  window maps frames to times and follows clock drift. Senders subtract
+  Opus's 2.5 ms look-ahead. A test with two real WebRTC peers in one
+  process measures every burst arriving within 0.1 ms of its target.
+- **Transport.** Play while jamming starts everyone together: the player
+  who pressed it picks a moment 150 ms plus the slowest round trip ahead,
+  and each engine starts at the exact device frame where that moment
+  reaches its speakers (`Command::PlayAt`). Stop stops everyone. Seeks and
+  tempo stay per person and through the document as before.
+- **Transport underneath.** WebRTC data channels via the `webrtc` crate
+  (0.21): audio on an unordered channel with no retransmits (a late packet
+  is useless), control on a reliable one. No trickle ICE: one offer and one
+  answer through the server. Whoever joins offers to everyone already
+  there, so offers never cross. A full mesh, fine for a handful of players.
+- **Roles.** Signaling rides on the project socket, so only members jam,
+  and the server attaches `canPlay` (owner or editor) to every introduction
+  and relayed signal. Viewers join as listeners: their app sends nothing and
+  everyone else drops audio from them anyway.
+- **Real-time safety.** The audio thread only touches atomics: the taps and
+  the playout ring are fixed arrays of `AtomicU32`, and the playout ring is
+  read-and-cleared as it plays. Encoding, decoding and networking run on
+  the jam session's own threads.
+- **Recording during a jam** is unchanged: each player records their own
+  input at full quality and takes reach everyone through the project.
+
 ## Deliberately simple so far
 
 | Area | Now | Later |
@@ -293,7 +342,10 @@ plugin gets the transport (tempo, bar, beat, playing).
 | Roles | Owner, editor, viewer | Commenter; per-track permissions |
 | Sync server | One instance; tokens checked at connect, memberships every 15 s | Redis extension for several instances |
 | Storage | No quotas; unreferenced blobs kept | Quotas per project, cleanup after 30 days |
-| Shared transport | Everyone plays independently; others' playheads are shown | Optional follow mode |
+| Shared transport | Everyone plays independently, except in a jam (play and stop are shared) | Optional follow mode outside jams |
+| Jam network | Full mesh, no trickle ICE, fixed 128 kbit/s | SFU for bigger groups, trickle ICE, bitrate adaptation |
+| Jam resampling | Linear, per 10 ms packet (monitoring only) | Windowed sinc |
+| Jam sources | The live instrument track and the raw input | Input through the armed track's inserts (needs software monitoring) |
 | Project files | JSON snapshot (no edit history) | Yjs updates, with history |
 | Plugin delay compensation | None: plugins report latency, it isn't compensated yet | Computed per path |
 | Plugin I/O | Stereo in, stereo out; no sidechain | Sidechain and multi-out instruments |

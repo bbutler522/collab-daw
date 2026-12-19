@@ -26,6 +26,8 @@ export interface LocalPresence {
    * freezes. Decides who keeps frozen renders up to date.
    */
   plugins?: PluginPresence | null;
+  /** Whether they're in the project's live jam. */
+  jamming?: boolean;
 }
 
 export interface Peer extends LocalPresence {

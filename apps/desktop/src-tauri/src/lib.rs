@@ -1,6 +1,7 @@
 //! Tauri shell: wires the web UI to the audio engine.
 
 mod commands;
+mod jam;
 mod plugins;
 mod state;
 
@@ -27,6 +28,7 @@ pub fn run() {
             );
             plugins::configure_engine(&state, data_dir.join("plugin-state"));
             app.manage(state);
+            app.manage(jam::Jam::default());
 
             // Pick up plugins installed since the last run.
             let scan = app.handle().clone();
@@ -85,6 +87,16 @@ pub fn run() {
             plugins::plugin_reload,
             plugins::plugin_save_state,
             plugins::freeze_track,
+            jam::jam_start,
+            jam::jam_stop,
+            jam::jam_offer,
+            jam::jam_answer,
+            jam::jam_accept,
+            jam::jam_remove,
+            jam::jam_settings,
+            jam::jam_play,
+            jam::jam_pause,
+            jam::jam_stats,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Collab DAW");

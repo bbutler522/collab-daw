@@ -6,6 +6,7 @@ import * as Y from "yjs";
 import { PRESENCE_COLORS, peerPlayheadTick, randomPresenceColor, usePeers } from "./collab/presence";
 import { accountFor } from "./account/api";
 import { loadServices, saveServices } from "./account/config";
+import { JamClient, type JamOptions, type JamState, type JamStats } from "./collab/jam";
 import { CollabSession } from "./collab/session";
 import { useAssetSync } from "./collab/useAssetSync";
 import { usePluginSync } from "./collab/usePluginSync";
@@ -44,6 +45,7 @@ import {
 import { useProjectDoc } from "./project/useProject";
 import type { Id, Peaks, ProjectJSON, TrackKind, Version } from "./project/types";
 import { assetSeconds } from "./project/types";
+import { JamPanel } from "./ui/JamPanel";
 import { type PresenceSettings, SharePanel } from "./ui/SharePanel";
 import { DEFAULT_RECORD_SETTINGS, type RecordSettings, RecordPanel } from "./ui/RecordPanel";
 import { Mixer } from "./ui/Mixer";
@@ -103,11 +105,24 @@ function loadRecordSettings(): RecordSettings {
   }
 }
 
+const JAM_SETTINGS_KEY = "collab-daw:jam-settings";
+const DEFAULT_JAM_OPTIONS: JamOptions = { mode: "tight", sendInput: false, gain: 1 };
+
+function loadJamOptions(): JamOptions {
+  try {
+    return { ...DEFAULT_JAM_OPTIONS, ...JSON.parse(localStorage.getItem(JAM_SETTINGS_KEY) ?? "{}") };
+  } catch {
+    return DEFAULT_JAM_OPTIONS;
+  }
+}
+
 /** How often a playing transport's position is shared with collaborators. */
 const PLAYHEAD_SHARE_MS = 250;
 
 const baseName = (path: string) => path.split(/[\\/]/).pop() ?? path;
 const stripExt = (name: string) => name.replace(/\.[^.]+$/, "");
+
+const JAM_OFF: JamState = { status: "off", self: null, peers: [], error: null };
 
 export default function App() {
   const { doc, project, tempo, undo, canUndo, canRedo, replaceDoc } = useProjectDoc();
@@ -155,6 +170,45 @@ export default function App() {
   );
   useEffect(() => () => session?.destroy(), [session]);
   useEffect(() => session?.setPresence({ user: me }), [session, me]);
+
+  // ------------------------------------------------------------ live jam
+
+  const [jamOptions, setJamOptions] = useState(loadJamOptions);
+  useEffect(() => localStorage.setItem(JAM_SETTINGS_KEY, JSON.stringify(jamOptions)), [jamOptions]);
+  const jamOptionsRef = useRef(jamOptions);
+  jamOptionsRef.current = jamOptions;
+  const meRef = useRef(me);
+  meRef.current = me;
+  const jam = useMemo(
+    () =>
+      session && engine.native
+        ? new JamClient(session.provider, engine, () => meRef.current.name, () => jamOptionsRef.current)
+        : null,
+    [session],
+  );
+  useEffect(() => () => jam?.destroy(), [jam]);
+  const jamState = useSyncExternalStore(
+    useCallback((cb: () => void) => jam?.subscribe(cb) ?? (() => {}), [jam]),
+    () => jam?.snapshot ?? JAM_OFF,
+  );
+  const jamming = jamState.status !== "off";
+  useEffect(() => session?.setPresence({ jamming }), [session, jamming]);
+  const [jamStats, setJamStats] = useState<JamStats | null>(null);
+  useEffect(() => {
+    if (!jamming) {
+      setJamStats(null);
+      return;
+    }
+    const id = setInterval(() => void engine.jamStats().then(setJamStats).catch(() => {}), 250);
+    return () => clearInterval(id);
+  }, [jamming]);
+  const updateJamOptions = useCallback(
+    (o: Partial<JamOptions>) => {
+      setJamOptions((prev) => ({ ...prev, ...o }));
+      if (jamming) void engine.jamSettings(o).catch(() => {});
+    },
+    [jamming],
+  );
 
   // Two people with the same color are hard to tell apart. If someone who
   // joined before us has ours, take a color nobody here is using.
@@ -504,8 +558,17 @@ export default function App() {
       void stopRecording(true);
       return;
     }
-    (transport.playing ? engine.pause() : engine.play()).catch((e) => flash(String(e)));
-  }, [transport.playing, recordingNow, stopRecording, flash]);
+    // In a jam, play and stop are everyone's.
+    const go =
+      jam && jamState.status === "on"
+        ? transport.playing
+          ? jam.pause()
+          : jam.play(transport.seconds)
+        : transport.playing
+          ? engine.pause()
+          : engine.play();
+    go.catch((e) => flash(String(e)));
+  }, [transport.playing, transport.seconds, recordingNow, stopRecording, flash, jam, jamState.status]);
 
   const seek = useCallback((secs: number) => {
     engine.seek(Math.max(0, secs)).catch(() => {});
@@ -950,27 +1013,40 @@ export default function App() {
           />
         }
         collab={
-          <SharePanel
-            account={account}
-            user={user}
-            services={services}
-            onServices={(next) => {
-              saveServices(next);
-              setSession(null);
-              setServices(next);
-            }}
-            settings={collabSettings}
-            onSettings={setCollabSettings}
-            project={sharedProject}
-            status={sessionStatus}
-            peers={peers}
-            me={me}
-            onShare={shareProject}
-            onOpen={(id) => void openSharedProject(id).catch((e) => flash(String(e)))}
-            onJoinInvite={joinWithInvite}
-            onDisconnect={leaveProject}
-            onError={flash}
-          />
+          <>
+            <JamPanel
+              state={jamState}
+              stats={jamStats}
+              options={jamOptions}
+              onOptions={updateJamOptions}
+              othersJamming={peers.filter((p) => p.jamming).length}
+              inputOpen={!!input}
+              canJam={!!jam && (sessionStatus === "connected" || sessionStatus === "readonly")}
+              onJoin={() => jam?.join()}
+              onLeave={() => void jam?.leave()}
+            />
+            <SharePanel
+              account={account}
+              user={user}
+              services={services}
+              onServices={(next) => {
+                saveServices(next);
+                setSession(null);
+                setServices(next);
+              }}
+              settings={collabSettings}
+              onSettings={setCollabSettings}
+              project={sharedProject}
+              status={sessionStatus}
+              peers={peers}
+              me={me}
+              onShare={shareProject}
+              onOpen={(id) => void openSharedProject(id).catch((e) => flash(String(e)))}
+              onJoinInvite={joinWithInvite}
+              onDisconnect={leaveProject}
+              onError={flash}
+            />
+          </>
         }
       />
       <Timeline
