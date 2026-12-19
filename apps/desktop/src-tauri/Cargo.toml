@@ -23,3 +23,9 @@ serde_json.workspace = true
 log.workspace = true
 tauri = { version = "2.13", features = [] }
 tauri-plugin-dialog = "2.9"
+tauri-plugin-updater = { version = "2.14", optional = true }
+
+[features]
+# Auto-update for release builds; the release workflow turns it on when the
+# updater signing key is configured (docs/releasing.md).
+updater = ["dep:tauri-plugin-updater"]

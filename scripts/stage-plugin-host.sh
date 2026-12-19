@@ -5,14 +5,33 @@
 #   cd apps/desktop && npx tauri build --config src-tauri/tauri.plugins.conf.json
 # The app finds the host next to its own executable, where the bundler
 # puts it (without the target suffix).
+#
+# TARGET=universal-apple-darwin builds both Mac architectures and joins
+# them with lipo, which is what `tauri build --target universal-apple-darwin`
+# expects. Build with the VST3 SDK present (scripts/fetch-vst3-sdk.sh) or
+# the host is CLAP only.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TARGET="${TARGET:-$(rustc -vV | sed -n 's/^host: //p')}"
-cargo build --release -p daw-plugin-host --target "$TARGET" --manifest-path "$ROOT/Cargo.toml"
-EXT=""
-case "$TARGET" in *windows*) EXT=".exe" ;; esac
-mkdir -p "$ROOT/apps/desktop/src-tauri/binaries"
-cp "$ROOT/target/$TARGET/release/collab-daw-plugin-host$EXT" \
-  "$ROOT/apps/desktop/src-tauri/binaries/collab-daw-plugin-host-$TARGET$EXT"
-echo "Staged collab-daw-plugin-host for $TARGET"
+BIN=collab-daw-plugin-host
+DEST="$ROOT/apps/desktop/src-tauri/binaries"
+mkdir -p "$DEST"
+
+build() {
+  cargo build --release --locked -p daw-plugin-host --target "$1" --manifest-path "$ROOT/Cargo.toml"
+}
+
+if [ "$TARGET" = universal-apple-darwin ]; then
+  for t in aarch64-apple-darwin x86_64-apple-darwin; do build "$t"; done
+  lipo -create -output "$DEST/$BIN-$TARGET" \
+    "$ROOT/target/aarch64-apple-darwin/release/$BIN" \
+    "$ROOT/target/x86_64-apple-darwin/release/$BIN"
+  lipo -info "$DEST/$BIN-$TARGET"
+else
+  build "$TARGET"
+  EXT=""
+  case "$TARGET" in *windows*) EXT=".exe" ;; esac
+  cp "$ROOT/target/$TARGET/release/$BIN$EXT" "$DEST/$BIN-$TARGET$EXT"
+fi
+echo "Staged $BIN for $TARGET"
