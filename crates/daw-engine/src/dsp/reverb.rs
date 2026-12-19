@@ -160,6 +160,7 @@ mod tests {
             left: &mut l,
             right: &mut r,
             sample_rate: 48_000,
+            transport: &Default::default(),
         });
         let early = rms(&l[2_000..12_000]);
         let late = rms(&l[80_000..90_000]);

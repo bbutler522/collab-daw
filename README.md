@@ -4,12 +4,11 @@ A desktop digital audio workstation built for real-time collaboration: several
 people arranging, recording and mixing the same song at once, with every
 machine rendering the audio itself.
 
-**Status: milestone 4.** A timeline that imports, records, arranges and plays
-audio and MIDI, a mixer with buses, sends and built-in effects, and named
-versions, all of which several people can edit live through a small sync
-server.
-Plugin hosting (VST3/CLAP) comes later; the code is structured for it. See
-[docs/architecture.md](docs/architecture.md).
+**Status: milestone 5.** A timeline that imports, records, arranges and plays
+audio and MIDI, a mixer with buses, sends, built-in effects and hosted
+CLAP/VST3 plugins, and named versions, all of which several people can edit
+live through a small sync server. See
+[docs/architecture.md](docs/architecture.md) and [docs/plugins.md](docs/plugins.md).
 
 ## What works
 
@@ -79,6 +78,22 @@ Plugin hosting (VST3/CLAP) comes later; the code is structured for it. See
   becomes a MIDI clip, latency-compensated like audio takes. Audio and MIDI
   tracks can record in the same take.
 
+### Plugins
+
+- CLAP and VST3 effects go in any effect slot (**+ Effect → Plugins**), and
+  instrument plugins replace the synth on an instrument track (the menu
+  under the instrument button). Plugins in the standard folders are found
+  at start-up; **Rescan plugins** is at the bottom of every effect menu.
+- Click a plugin to see its parameters, and **Open plugin window** for its
+  own editor. What you change there (knobs, presets, anything it saves)
+  goes into the project for everyone.
+- Each plugin runs in its own process: if one crashes, its slot says so,
+  the rest keeps playing, and **Reload** brings it back as it was.
+- Collaborators without a plugin hear a **frozen render** of the track
+  instead (❄ on the strip). In a shared project, someone who has the
+  plugins keeps those renders up to date by themselves; **Freeze now** does
+  it on demand.
+
 ### Versions
 
 - The **Versions** tab saves the project under a name ("before vocals").
@@ -112,6 +127,9 @@ crates/daw-model     Project document types (mirror of the Yjs doc), tempo map
 crates/daw-engine    Real-time audio engine: decode, compile, render, cpal output,
                      input, recorder thread, take alignment and FLAC encoding
 crates/daw-assets    Local content-addressed asset cache, upload/download client
+crates/daw-plugin-ipc   Talking to plugin host processes; plugin scanning
+crates/daw-plugin-host  The plugin host binary (CLAP, and VST3 through a C++ shim)
+crates/daw-test-plugin  A tiny CLAP plugin the tests host
 apps/desktop         Tauri 2 app: React + TypeScript UI, Yjs document
   src/project        Yjs document, edit operations, undo, tempo map (TS)
   src/collab         Sync session, presence, asset sync
@@ -147,10 +165,14 @@ Two copies of the app on one machine need separate data folders, or the
 second will find the first one's audio cache. On Linux:
 `XDG_DATA_HOME=/tmp/second npm run tauri dev`.
 
+VST3 support needs Steinberg's SDK (MIT): run `scripts/fetch-vst3-sdk.sh`
+once. Without it the plugin host builds with CLAP only. See
+[docs/plugins.md](docs/plugins.md) for packaging the host with the app.
+
 Tests and checks:
 
 ```sh
-cargo test --workspace                 # model + engine (no audio device needed)
+cargo test --workspace                 # model, engine, plugin host (no audio device needed)
 cargo clippy --workspace --all-targets -- -D warnings
 cd apps/desktop && npm test && npm run typecheck
 cd server && npm test && npm run typecheck

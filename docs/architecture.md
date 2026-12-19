@@ -1,8 +1,9 @@
 # Architecture notes
 
 The full design is in the Collab DAW architecture doc (shared separately).
-This file records how milestones 1 to 3 implement it and what is
-deliberately deferred.
+This file records how milestones 1 to 5 implement it and what is
+deliberately deferred. Plugin hosting (milestone 5) has its own page:
+[plugins.md](plugins.md).
 
 ## Native, not browser
 
@@ -27,7 +28,9 @@ tracks: Y.Map<id, Y.Map>   name, kind (audio | instrument | bus), color, order,
                            sends: Y.Map<id, Y.Map { target, levelDb, preFader }>
                            inserts: Y.Map<id, Y.Map { order, kind, bypass,
                                                       params: Y.Map<paramId, number> }>
-                           instrument?: Y.Map { kind: "synth", params: Y.Map }
+                           instrument?: Y.Map { kind: "synth" | "plugin", params: Y.Map,
+                                                plugin?, stateKey? }
+                           freeze?: Y.Map { assetId, throughInsert, hash }
 assets: Y.Map<sha256, Asset>   name, sha256, durationSamples, sampleRate,
                                channels, storageKey ("assets/<sha256>"),
                                peaksKey? ("peaks/<sha256 of the peaks file>")
@@ -46,6 +49,9 @@ versions: Y.Map<id, Version>     name, createdAt, author, project (JSON string)
   what gives per-user undo once other people's edits arrive.
 - Per-person state (selection, playhead, pointer) is not document state. It
   is shared through Yjs awareness while in a shared project (below).
+- Inserts of kind `"plugin"` carry `plugin: { format, id, name, vendor }`
+  and `stateKey: "state/<sha256>"`; schema 4 (milestone 5) added these and
+  `freeze`, all optional. See [plugins.md](plugins.md).
 - `schemaVersion` 2 made `storageKey` a storage key instead of a local path.
   `migrateJSON` upgrades schema 1 files on open and remembers the old paths
   once, to copy those files into the asset cache.
@@ -215,7 +221,10 @@ local ones. `daw-model` types stay the same either way.
 
 Each track renders into its own scratch buffer, runs its insert chain in
 place, then fader and pan. `processor::Processor` is the trait the built-in
-effects (`dsp/`) implement and hosted VST3/CLAP plugins will too.
+effects (`dsp/`) implement, and so does `plugins::PluginFx`, which hands the
+block to a hosted plugin's process through shared memory. Instrument
+plugins get the track's notes as events with sample offsets, and every
+plugin gets the transport (tempo, bar, beat, playing).
 
 ## Deliberately simple so far
 
@@ -234,7 +243,10 @@ effects (`dsp/`) implement and hosted VST3/CLAP plugins will too.
 | Server storage | One state file per project | Postgres update log with snapshots |
 | Shared transport | Everyone plays independently; others' playheads are shown | Optional follow mode |
 | Project files | JSON snapshot (no edit history) | Yjs updates, with history |
-| Plugin delay compensation | Not needed: built-in effects add no latency | Computed per path once plugins report latency |
+| Plugin delay compensation | None: plugins report latency, it isn't compensated yet | Computed per path |
+| Plugin I/O | Stereo in, stereo out; no sidechain | Sidechain and multi-out instruments |
+| Frozen renders | Whole track from the start, re-rendered after each change; buses can't freeze; machines with the plugins download them too | Partial re-renders, frozen buses, fetch only when needed |
+| Linux plugin editors | CLAP only (VST3 needs `IRunLoop`) | VST3 run loop |
 | MIDI | Notes only (no CC, pitch bend or sustain pedal); notes held across the playhead start aren't chased | CC lanes, automation, chase |
 | Versions | Full JSON copy each; restore replaces | Diff preview, compaction |
-| Instruments | One built-in synth | Hosted instrument plugins (M5) |
+| Instruments | One built-in synth, or a CLAP/VST3 instrument | Multi-timbral instruments |

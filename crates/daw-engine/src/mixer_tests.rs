@@ -22,6 +22,7 @@ fn bus(name: &str, order: f64) -> Track {
         sends: Default::default(),
         inserts: Default::default(),
         instrument: None,
+        freeze: None,
     }
 }
 
@@ -46,6 +47,8 @@ fn instrument_track(notes: &[(f32, i64, i64)]) -> Track {
     t.instrument = Some(Instrument {
         kind: "synth".into(),
         params: BTreeMap::new(),
+        plugin: None,
+        state_key: None,
     });
     t.clips.insert(
         "m".into(),
@@ -118,7 +121,13 @@ fn bus_cycles_are_broken_not_looped() {
     p.tracks.insert("a".into(), a);
     p.tracks.insert("b".into(), b);
     p.tracks.get_mut("t").unwrap().output = Some("a".into());
-    let arr = Arrangement::compile(&p, &ramp_assets(1000, 1000), 1000, None);
+    let arr = Arrangement::compile(
+        &p,
+        &ramp_assets(1000, 1000),
+        1000,
+        None,
+        &crate::plugins::NoPlugins,
+    );
     // A runs first and feeds B; B's output back to A is dropped (to master).
     let kinds: Vec<_> = arr
         .tracks
@@ -173,6 +182,8 @@ fn master_volume_and_insert_apply_to_the_mix() {
             kind: "delay".into(),
             bypass: false,
             params: BTreeMap::from([("mix".into(), 1.0), ("time".into(), 500.0)]),
+            plugin: None,
+            state_key: None,
         },
     );
     engine.set_project(&p).unwrap();
@@ -190,6 +201,8 @@ fn effect_tails_survive_edits_while_playing() {
         kind: "reverb".into(),
         bypass: false,
         params: BTreeMap::from([("mix".into(), 1.0), ("size".into(), 0.9)]),
+        plugin: None,
+        state_key: None,
     };
     p.tracks
         .get_mut("t")

@@ -106,6 +106,7 @@ mod tests {
             left: &mut l,
             right: &mut r,
             sample_rate: 48_000,
+            transport: &Default::default(),
         });
         let reduction = 20.0 * (rms(&l[24_000..]) / rms(&input[24_000..])).log10();
         assert!((reduction + 15.0).abs() < 1.5, "reduction {reduction}");
@@ -118,6 +119,7 @@ mod tests {
             left: &mut l,
             right: &mut r,
             sample_rate: 48_000,
+            transport: &Default::default(),
         });
         assert!((rms(&l) / rms(&quiet) - 1.0).abs() < 0.01);
     }

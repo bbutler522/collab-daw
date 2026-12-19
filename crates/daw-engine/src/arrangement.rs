@@ -6,11 +6,16 @@
 //! the renderer whole, so the audio thread never sees a half-applied edit.
 
 use crate::dsp::{create_effect, Synth};
+use crate::plugins::{PluginFx, PluginLookup};
 use crate::processor::Processor;
 use crate::renderer::MAX_BLOCK;
 use crate::AudioData;
 use daw_model::devices::{devices, ParamValues, MAX_PARAMS};
-use daw_model::{db_to_gain, ordered_inserts, ClipSource, Id, Insert, Project, TrackKind};
+use daw_model::{
+    db_to_gain, instrument_slot, ordered_inserts, ClipSource, Id, Insert, Project, Track,
+    TrackKind, PLUGIN_KIND,
+};
+use daw_plugin_ipc::{RtPlugin, ShmEvent, Transport, MAX_EVENTS};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -89,6 +94,45 @@ pub struct RtTrack {
     pub meter: usize,
     /// Receives notes played live on a MIDI keyboard.
     pub live: bool,
+    /// A hosted instrument plugin, instead of `synth`.
+    pub plugin: Option<RtPlugin>,
+    /// `notes` again, sorted by end frame, for the plugin's note-offs.
+    pub note_offs: Vec<RtNote>,
+    /// Scratch list of the block's events for the plugin (never grows on
+    /// the audio thread).
+    pub events: Vec<ShmEvent>,
+    /// Live notes and releases waiting for the next block.
+    pub pending: Vec<ShmEvent>,
+    /// Sequenced notes the plugin is holding, per key.
+    pub sounding: [u8; 128],
+    /// Playing its frozen render because a plugin is missing here.
+    pub frozen: bool,
+}
+
+/// Room for live events between blocks.
+pub const PENDING_EVENTS: usize = 256;
+
+impl RtTrack {
+    /// Queues a note for the instrument plugin at the next block. If the
+    /// queue is full, the oldest notes are replaced by "all notes off".
+    pub fn queue_event(&mut self, e: ShmEvent) {
+        if self.pending.len() < PENDING_EVENTS {
+            self.pending.push(e);
+        } else {
+            self.pending.clear();
+            self.pending.push(ShmEvent::all_notes_off(0));
+        }
+    }
+
+    /// Releases the sequenced notes a plugin instrument is holding.
+    pub fn release_plugin_notes(&mut self) {
+        for key in 0..128u8 {
+            if self.sounding[key as usize] > 0 {
+                self.sounding[key as usize] = 0;
+                self.queue_event(ShmEvent::note_off(0, key));
+            }
+        }
+    }
 }
 
 /// Peak levels the audio thread publishes per track (and the master, last),
@@ -180,6 +224,106 @@ pub struct Arrangement {
     pub end_frame: u64,
     /// Beat grid for the metronome.
     pub clicks: Vec<ClickSegment>,
+    /// Tempo and meter, for the transport plugins see.
+    pub tempo: Vec<TempoSegment>,
+}
+
+/// A stretch of constant tempo, for working out the musical position.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TempoSegment {
+    pub start_frame: f64,
+    /// Quarter notes from the song start to this segment.
+    pub start_beats: f64,
+    pub bpm: f64,
+    pub time_sig: [u16; 2],
+    /// Bars before this segment.
+    pub first_bar: i32,
+}
+
+/// Tempo segments of a project (each tempo point starts a bar).
+pub fn tempo_segments(project: &Project, sample_rate: u32) -> Vec<TempoSegment> {
+    let tempo = project.tempo();
+    let tpq = f64::from(project.meta.ticks_per_quarter.max(1));
+    let mut points: Vec<_> = project
+        .tempo_map
+        .iter()
+        .filter(|p| p.bpm.is_finite() && p.bpm > 0.0)
+        .copied()
+        .collect();
+    points.sort_by_key(|p| p.tick);
+    points.dedup_by_key(|p| p.tick);
+    if points.first().is_none_or(|p| p.tick > 0) {
+        let bpm = points.first().map_or(120.0, |p| p.bpm);
+        points.insert(
+            0,
+            daw_model::TempoPoint {
+                tick: 0,
+                bpm,
+                time_sig: [4, 4],
+            },
+        );
+    }
+    let mut out: Vec<TempoSegment> = Vec::new();
+    for p in points {
+        let start_beats = p.tick as f64 / tpq;
+        let first_bar = match out.last() {
+            Some(prev) => {
+                let bar = bar_quarters(prev.time_sig);
+                prev.first_bar + ((start_beats - prev.start_beats) / bar).round() as i32
+            }
+            None => 0,
+        };
+        let den = if p.time_sig[1] == 0 { 4 } else { p.time_sig[1] };
+        out.push(TempoSegment {
+            start_frame: tempo.tick_to_seconds(p.tick) * f64::from(sample_rate),
+            start_beats,
+            bpm: p.bpm,
+            time_sig: [p.time_sig[0].max(1) as u16, den as u16],
+            first_bar,
+        });
+    }
+    out
+}
+
+fn bar_quarters(sig: [u16; 2]) -> f64 {
+    f64::from(sig[0].max(1)) * 4.0 / f64::from(sig[1].max(1))
+}
+
+/// The transport at `frame`.
+pub fn transport_at(
+    segments: &[TempoSegment],
+    sample_rate: u32,
+    frame: u64,
+    playing: bool,
+) -> Transport {
+    let f = frame as f64;
+    let Some(seg) = segments
+        .iter()
+        .rev()
+        .find(|s| s.start_frame <= f)
+        .or(segments.first())
+    else {
+        return Transport {
+            playing,
+            frame,
+            tempo: 120.0,
+            time_sig: [4, 4],
+            ..Default::default()
+        };
+    };
+    let beats = seg.start_beats
+        + (f - seg.start_frame).max(0.0) / f64::from(sample_rate.max(1)) * seg.bpm / 60.0;
+    let bar = bar_quarters(seg.time_sig);
+    let bars = ((beats - seg.start_beats) / bar).floor();
+    Transport {
+        playing,
+        frame,
+        tempo: seg.bpm,
+        beats,
+        bar_start_beats: seg.start_beats + bars * bar,
+        bar_number: seg.first_bar + bars as i32,
+        time_sig: seg.time_sig,
+    }
 }
 
 impl Default for Arrangement {
@@ -193,6 +337,7 @@ impl Default for Arrangement {
             meters: Arc::new(Meters::new(vec![MASTER_METER.into()])),
             end_frame: 0,
             clicks: Vec::new(),
+            tempo: Vec::new(),
         }
     }
 }
@@ -244,11 +389,30 @@ pub fn pan_gains(pan: f32) -> (f32, f32) {
 fn compile_inserts(
     inserts: &std::collections::BTreeMap<String, Insert>,
     sample_rate: u32,
+    plugins: &dyn PluginLookup,
+    skip_through: Option<&str>,
 ) -> Vec<RtInsert> {
     let specs = &devices().effects;
-    ordered_inserts(inserts)
-        .into_iter()
+    let mut list = ordered_inserts(inserts);
+    if let Some(through) = skip_through {
+        // A frozen render already includes these.
+        if let Some(i) = list.iter().position(|(id, _)| id.as_str() == through) {
+            list.drain(..=i);
+        }
+    }
+    list.into_iter()
         .map(|(id, ins)| {
+            if ins.kind == PLUGIN_KIND {
+                return RtInsert {
+                    id: id.clone(),
+                    kind: ins.kind.clone(),
+                    bypass: ins.bypass,
+                    params: [0.0; MAX_PARAMS],
+                    fx: plugins
+                        .rt(id)
+                        .map(|rt| Box::new(PluginFx::new(rt)) as Box<dyn Processor>),
+                };
+            }
             let params = specs
                 .get(&ins.kind)
                 .map(|spec| spec.resolve(&ins.params))
@@ -262,6 +426,31 @@ fn compile_inserts(
             }
         })
         .collect()
+}
+
+/// The plugin slots a track's frozen render covers: its instrument (if a
+/// plugin) and its inserts up to `through_insert`.
+pub fn frozen_slots(track_id: &str, track: &Track) -> Vec<String> {
+    let Some(freeze) = &track.freeze else {
+        return Vec::new();
+    };
+    let mut slots = Vec::new();
+    if let Some(instr) = &track.instrument {
+        if instr.kind == PLUGIN_KIND && track.kind == TrackKind::Instrument {
+            slots.push(instrument_slot(track_id));
+        }
+    }
+    if let Some(through) = &freeze.through_insert {
+        for (id, ins) in track.ordered_inserts() {
+            if ins.kind == PLUGIN_KIND {
+                slots.push(id.clone());
+            }
+            if id == through {
+                break;
+            }
+        }
+    }
+    slots
 }
 
 /// Orders bus ids so that a bus comes after every bus feeding it. Buses
@@ -307,11 +496,14 @@ impl Arrangement {
     /// isn't loaded yet are skipped rather than failing the whole compile: in
     /// a shared project that is normal while a file downloads.
     /// `live_target` is the instrument track that plays MIDI input.
+    /// `plugins` supplies hosted plugins; where one won't play here, a
+    /// track's frozen render (if any) stands in for it.
     pub fn compile(
         project: &Project,
         assets: &HashMap<String, Arc<AudioData>>,
         sample_rate: u32,
         live_target: Option<&str>,
+        plugins: &dyn PluginLookup,
     ) -> Self {
         let sr = f64::from(sample_rate);
         let tempo = project.tempo();
@@ -337,6 +529,17 @@ impl Arrangement {
         let buses = bus_order.iter().map(|id| (id, &project.tracks[id]));
         for (id, track) in sources.map(|(id, t)| (*id, *t)).chain(buses) {
             let my_slot = slot_of(id);
+            // Play the frozen render if a plugin it covers won't play here.
+            let frozen_audio = track
+                .freeze
+                .as_ref()
+                .filter(|_| track.kind != TrackKind::Bus)
+                .filter(|_| {
+                    frozen_slots(id, track)
+                        .iter()
+                        .any(|slot| !plugins.plays_live(slot))
+                })
+                .and_then(|f| assets.get(&f.asset_id).map(|a| (f, a)));
             let silenced = match track.kind {
                 TrackKind::Bus => false,
                 _ => track.mute || (any_solo && !track.solo),
@@ -378,8 +581,22 @@ impl Arrangement {
 
             let mut clips = Vec::new();
             let mut notes = Vec::new();
+            if let Some((_, audio)) = frozen_audio {
+                let len = audio.frames() as u64;
+                if len > 0 {
+                    clips.push(RtClip {
+                        start: 0,
+                        len,
+                        src_offset: 0,
+                        gain: 1.0,
+                        declick_frames: 0,
+                        audio: Arc::clone(audio),
+                    });
+                }
+            }
             for clip in track.clips.values() {
-                if clip.length_ticks <= 0 || track.kind == TrackKind::Bus {
+                if clip.length_ticks <= 0 || track.kind == TrackKind::Bus || frozen_audio.is_some()
+                {
                     continue;
                 }
                 match &clip.source {
@@ -454,7 +671,18 @@ impl Arrangement {
                 end_frame = end_frame.max(end);
             }
 
+            let mut plugin = None;
             let (synth, synth_params) = match track.kind {
+                _ if frozen_audio.is_some() => (None, [0.0; MAX_PARAMS]),
+                TrackKind::Instrument
+                    if track
+                        .instrument
+                        .as_ref()
+                        .is_some_and(|i| i.kind == PLUGIN_KIND) =>
+                {
+                    plugin = plugins.rt(&instrument_slot(id));
+                    (None, [0.0; MAX_PARAMS])
+                }
                 TrackKind::Instrument => {
                     let kind = track
                         .instrument
@@ -479,24 +707,45 @@ impl Arrangement {
                 _ => (None, [0.0; MAX_PARAMS]),
             };
 
+            let mut note_offs = if plugin.is_some() {
+                notes.clone()
+            } else {
+                Vec::new()
+            };
+            note_offs.sort_by_key(|n| (n.end, n.pitch));
+            let skip_through = frozen_audio.and_then(|(f, _)| f.through_insert.as_deref());
             tracks.push(RtTrack {
                 id: id.clone(),
                 kind: match (track.kind, my_slot) {
                     (TrackKind::Bus, Some(slot)) => RtKind::Bus(slot),
-                    (TrackKind::Instrument, _) => RtKind::Instrument,
+                    (TrackKind::Instrument, _) if frozen_audio.is_none() => RtKind::Instrument,
                     _ => RtKind::Audio,
                 },
                 clips,
                 notes,
                 synth,
                 synth_params,
-                inserts: compile_inserts(&track.inserts, sample_rate),
+                inserts: compile_inserts(&track.inserts, sample_rate, plugins, skip_through),
                 gain_l: volume * pl,
                 gain_r: volume * pr,
                 output,
                 sends,
                 meter: tracks.len(),
                 live: track.kind == TrackKind::Instrument && live_target == Some(id.as_str()),
+                events: if plugin.is_some() {
+                    Vec::with_capacity(MAX_EVENTS)
+                } else {
+                    Vec::new()
+                },
+                pending: if plugin.is_some() {
+                    Vec::with_capacity(PENDING_EVENTS)
+                } else {
+                    Vec::new()
+                },
+                plugin,
+                note_offs,
+                sounding: [0; 128],
+                frozen: frozen_audio.is_some(),
             });
         }
 
@@ -509,23 +758,57 @@ impl Arrangement {
                 .map(|_| [vec![0.0; MAX_BLOCK], vec![0.0; MAX_BLOCK]])
                 .collect(),
             tracks,
-            master_inserts: compile_inserts(&project.master.inserts, sample_rate),
+            master_inserts: compile_inserts(&project.master.inserts, sample_rate, plugins, None),
             master_gain: db_to_gain(project.master.volume_db),
             meters: Arc::new(Meters::new(meter_ids)),
             end_frame,
             clicks: click_segments(project, sample_rate),
+            tempo: tempo_segments(project, sample_rate),
         }
+    }
+
+    /// Track ids playing their frozen render instead of live plugins.
+    pub fn frozen_tracks(&self) -> Vec<&str> {
+        self.tracks
+            .iter()
+            .filter(|t| t.frozen)
+            .map(|t| t.id.as_str())
+            .collect()
     }
 
     /// Takes over the running effect and synth instances (and so their
     /// tails and held notes) from `old` wherever the same insert or track
     /// is still there, then applies this arrangement's parameters to them.
     /// Runs on the audio thread: only pointer swaps and coefficient math.
-    pub fn adopt_state(&mut self, old: &mut Arrangement) {
+    /// `position` is the transport frame, to tell which held plugin notes
+    /// are still in the song.
+    pub fn adopt_state(&mut self, old: &mut Arrangement, position: u64) {
         for track in &mut self.tracks {
             let Some(prev) = old.tracks.iter_mut().find(|t| t.id == track.id) else {
                 continue;
             };
+            if track.plugin.is_some() && prev.plugin.is_some() {
+                // Same instrument process: carry its held notes across and
+                // release any whose note is gone from the new arrangement.
+                std::mem::swap(&mut track.pending, &mut prev.pending);
+                for key in 0..128usize {
+                    let held = prev.sounding[key];
+                    if held == 0 {
+                        continue;
+                    }
+                    let still_there = track.notes.iter().any(|n| {
+                        n.pitch as usize == key && n.start < position && n.end >= position
+                    });
+                    if still_there {
+                        track.sounding[key] = held;
+                    } else {
+                        track.queue_event(ShmEvent::note_off(0, key as u8));
+                    }
+                }
+                if prev.live && !track.live {
+                    track.queue_event(ShmEvent::all_notes_off(0));
+                }
+            }
             if let (Some(new), Some(running)) = (track.synth.as_mut(), prev.synth.as_mut()) {
                 std::mem::swap(new, running);
                 new.set_params(&track.synth_params);
@@ -595,6 +878,7 @@ pub(crate) mod tests {
             sends: Default::default(),
             inserts: Default::default(),
             instrument: None,
+            freeze: None,
         };
         track.clips.insert(
             "c".into(),
@@ -621,7 +905,13 @@ pub(crate) mod tests {
     fn converts_ticks_to_frames() {
         // 120 BPM, 960 tpq: 960 ticks = 0.5 s = 500 frames at 1 kHz.
         let p = project_with_clip(960, 480, 96);
-        let a = Arrangement::compile(&p, &ramp_assets(1000, 1000), 1000, None);
+        let a = Arrangement::compile(
+            &p,
+            &ramp_assets(1000, 1000),
+            1000,
+            None,
+            &crate::plugins::NoPlugins,
+        );
         let c = &a.tracks[0].clips[0];
         assert_eq!((c.start, c.len, c.src_offset), (500, 250, 50));
         assert_eq!(a.end_frame, 750);
@@ -631,12 +921,24 @@ pub(crate) mod tests {
     fn clamps_to_source_length_and_timeline_start() {
         // Clip asks for 2 s of a 1 s file.
         let p = project_with_clip(0, 3840, 0);
-        let a = Arrangement::compile(&p, &ramp_assets(1000, 1000), 1000, None);
+        let a = Arrangement::compile(
+            &p,
+            &ramp_assets(1000, 1000),
+            1000,
+            None,
+            &crate::plugins::NoPlugins,
+        );
         assert_eq!(a.tracks[0].clips[0].len, 1000);
 
         // Starts 0.25 s before zero.
         let p = project_with_clip(-480, 960, 0);
-        let a = Arrangement::compile(&p, &ramp_assets(1000, 1000), 1000, None);
+        let a = Arrangement::compile(
+            &p,
+            &ramp_assets(1000, 1000),
+            1000,
+            None,
+            &crate::plugins::NoPlugins,
+        );
         let c = &a.tracks[0].clips[0];
         assert_eq!((c.start, c.len, c.src_offset), (0, 250, 250));
     }
@@ -645,25 +947,36 @@ pub(crate) mod tests {
     fn skips_missing_assets_and_muted_or_unsoloed_tracks() {
         let p = project_with_clip(0, 960, 0);
         assert!(
-            Arrangement::compile(&p, &HashMap::new(), 1000, None).tracks[0]
+            Arrangement::compile(&p, &HashMap::new(), 1000, None, &crate::plugins::NoPlugins)
+                .tracks[0]
                 .clips
                 .is_empty()
         );
 
         let mut muted = p.clone();
         muted.tracks.get_mut("t").unwrap().mute = true;
-        assert!(
-            Arrangement::compile(&muted, &ramp_assets(10, 1000), 1000, None)
-                .tracks
-                .is_empty()
-        );
+        assert!(Arrangement::compile(
+            &muted,
+            &ramp_assets(10, 1000),
+            1000,
+            None,
+            &crate::plugins::NoPlugins
+        )
+        .tracks
+        .is_empty());
 
         let mut soloed = p.clone();
         let mut other = soloed.tracks["t"].clone();
         other.solo = true;
         other.clips.clear();
         soloed.tracks.insert("s".into(), other);
-        let a = Arrangement::compile(&soloed, &ramp_assets(10, 1000), 1000, None);
+        let a = Arrangement::compile(
+            &soloed,
+            &ramp_assets(10, 1000),
+            1000,
+            None,
+            &crate::plugins::NoPlugins,
+        );
         assert_eq!(a.tracks.len(), 1);
         assert!(
             a.tracks[0].clips.is_empty(),

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tauri::{Manager, State};
 
-type CmdResult<T> = Result<T, String>;
+pub type CmdResult<T> = Result<T, String>;
 
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -28,8 +28,8 @@ pub fn audio_info(state: State<'_, AppState>) -> AudioInfo {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoadedAudio {
-    asset: Asset,
-    peaks: Peaks,
+    pub asset: Asset,
+    pub peaks: Peaks,
 }
 
 /// The document's storage key for an asset. The same on every machine;
@@ -55,7 +55,7 @@ fn cache_peaks(cache: &AssetCache, peaks: &Peaks) -> CmdResult<String> {
 
 /// Decodes a cached file into the engine and returns its asset record and
 /// waveform, named `name`.
-async fn decode_into_engine(
+pub async fn decode_into_engine(
     state: &State<'_, AppState>,
     cached: PathBuf,
     name: String,
@@ -473,7 +473,7 @@ pub fn set_midi_target(state: State<'_, AppState>, track_id: Option<String>) -> 
     state.engine().set_midi_target(track_id).map_err(err)
 }
 
-fn unique() -> String {
+pub fn unique() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())

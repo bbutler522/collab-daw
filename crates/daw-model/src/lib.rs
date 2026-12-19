@@ -30,7 +30,9 @@ pub type Id = String;
 /// `migrateJSON`). 2: `Asset::storage_key` is `assets/<sha256>`.
 /// 3: mixer (buses, sends, inserts, master), instrument tracks and MIDI
 /// clips. All new fields are optional, so schema 2 documents read as-is.
-pub const SCHEMA_VERSION: u32 = 3;
+/// 4: third-party plugins (`plugin` and `stateKey` on inserts and
+/// instruments) and frozen renders (`Track::freeze`). Also optional.
+pub const SCHEMA_VERSION: u32 = 4;
 pub const TICKS_PER_QUARTER: u32 = 960;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -111,6 +113,60 @@ pub struct Track {
     /// What an instrument track plays its MIDI through.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instrument: Option<Instrument>,
+    /// A render of this track through its plugins, for machines that lack
+    /// one of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeze: Option<Freeze>,
+}
+
+/// A third-party plugin, named the same way on every machine. Each machine
+/// finds its own copy through its plugin scan; the path is never stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginRef {
+    /// `clap` or `vst3`.
+    pub format: String,
+    /// CLAP: the plugin's reverse-DNS id. VST3: the class id, 32 hex digits.
+    pub id: String,
+    /// For showing to people who don't have it.
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub vendor: String,
+}
+
+impl PluginRef {
+    /// `format:id`, as plugin scans key them.
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.format, self.id)
+    }
+}
+
+/// The insert and instrument `kind` for a hosted plugin.
+pub const PLUGIN_KIND: &str = "plugin";
+
+/// The plugin slot id of a track's instrument (inserts use their own id).
+pub fn instrument_slot(track_id: &str) -> String {
+    format!("instrument:{track_id}")
+}
+
+/// A track rendered through its plugins, so collaborators without one of
+/// them still hear it. It covers the track's source (clips or instrument)
+/// and its inserts up to and including `through_insert`; later inserts,
+/// the fader and sends still run live. A machine that has every plugin in
+/// that range ignores it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Freeze {
+    /// The rendered audio, starting at tick 0.
+    pub asset_id: Id,
+    /// The last insert the render includes, `None` for the instrument only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through_insert: Option<Id>,
+    /// Fingerprint of everything the render depends on, so the UI can tell
+    /// when it's out of date.
+    #[serde(default)]
+    pub hash: String,
 }
 
 /// A copy of a track's signal sent to a bus, for example to share a reverb.
@@ -136,9 +192,19 @@ pub struct Insert {
     #[serde(default)]
     pub bypass: bool,
     /// Parameter values by id. Each is its own CRDT entry, so two people
-    /// turning different knobs of one effect both win.
+    /// turning different knobs of one effect both win. For a plugin, the
+    /// ids are its parameter ids in decimal, and the values are what the
+    /// plugin uses (plain values for CLAP, 0..1 for VST3).
     #[serde(default)]
     pub params: BTreeMap<String, f64>,
+    /// Set when `kind` is [`PLUGIN_KIND`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<PluginRef>,
+    /// The plugin's full saved state, `state/<sha256>`, in the same
+    /// content-addressed storage as audio. Parameters in `params` apply on
+    /// top of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -147,6 +213,23 @@ pub struct Instrument {
     pub kind: String,
     #[serde(default)]
     pub params: BTreeMap<String, f64>,
+    /// Set when `kind` is [`PLUGIN_KIND`]; see [`Insert::plugin`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<PluginRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_key: Option<String>,
+}
+
+/// A plugin used somewhere in a project.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginSlot<'a> {
+    /// The insert id, or [`instrument_slot`] of the track.
+    pub slot: String,
+    /// The track it's on; `None` for the master.
+    pub track: Option<&'a Id>,
+    pub plugin: &'a PluginRef,
+    pub params: &'a BTreeMap<String, f64>,
+    pub state_key: Option<&'a str>,
 }
 
 /// A MIDI note inside a clip. `start_tick` is measured from the start of
@@ -272,6 +355,47 @@ impl Project {
             .map(Clip::end_tick)
             .max()
             .unwrap_or(0)
+    }
+
+    /// Every hosted plugin in the project: instruments and track and master
+    /// inserts.
+    pub fn plugin_slots(&self) -> Vec<PluginSlot<'_>> {
+        fn inserts<'a>(
+            track: Option<&'a Id>,
+            map: &'a BTreeMap<Id, Insert>,
+            out: &mut Vec<PluginSlot<'a>>,
+        ) {
+            for (id, ins) in map {
+                if let Some(plugin) = ins.plugin.as_ref().filter(|_| ins.kind == PLUGIN_KIND) {
+                    out.push(PluginSlot {
+                        slot: id.clone(),
+                        track,
+                        plugin,
+                        params: &ins.params,
+                        state_key: ins.state_key.as_deref(),
+                    });
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (track_id, track) in &self.tracks {
+            if let Some(instr) = &track.instrument {
+                if let Some(plugin) = instr.plugin.as_ref().filter(|_| instr.kind == PLUGIN_KIND) {
+                    if track.kind == TrackKind::Instrument {
+                        out.push(PluginSlot {
+                            slot: instrument_slot(track_id),
+                            track: Some(track_id),
+                            plugin,
+                            params: &instr.params,
+                            state_key: instr.state_key.as_deref(),
+                        });
+                    }
+                }
+            }
+            inserts(Some(track_id), &track.inserts, &mut out);
+        }
+        inserts(None, &self.master.inserts, &mut out);
+        out
     }
 
     /// Clips whose asset is not in the document. A merged CRDT document can
