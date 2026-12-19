@@ -9,7 +9,8 @@
 // Access: every connection presents a Supabase access token. Owners and
 // editors get a read-write connection, viewers a read-only one (the server
 // drops their document updates but relays their presence), and anyone else
-// is refused. Live jams (jam.ts) use the same sockets: players are
+// is refused. Viewers can still comment and chat: they send those edits as
+// messages and the server applies them for them (notes.ts). Live jams (jam.ts) use the same sockets: players are
 // introduced to each other and their WebRTC offers relayed, with owners and
 // editors marked as players and viewers as listeners. Open connections are re-checked against the database every
 // `accessRecheckMs`, so removing someone or changing their role applies
@@ -28,6 +29,7 @@ import { Access, AssetIndex, type Role, canEdit, createPool } from "./db.js";
 import { type DocStore, PgDocStore } from "./docStore.js";
 import { JamRooms } from "./jam.js";
 import { isProjectId } from "./names.js";
+import { handleNote } from "./notes.js";
 
 /** Per-connection context, set when the connection is authenticated. */
 export interface ConnectionContext {
@@ -114,8 +116,10 @@ export function createCollabServer(config: Config, deps: ServerDeps = {}): Colla
       await docs.store(documentName, document);
     },
 
-    // Live jam signaling rides on the project socket (stateless messages).
-    async onStateless({ connection, documentName, payload }) {
+    // Live jam signaling and viewers' comments ride on the project socket
+    // (stateless messages).
+    async onStateless({ connection, document, documentName, payload }) {
+      if (handleNote(document, connection, payload)) return;
       jams.handle(documentName, connection, payload);
     },
 

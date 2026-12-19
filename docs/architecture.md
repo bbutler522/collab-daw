@@ -174,7 +174,8 @@ versions: Y.Map<id, Version>     name, createdAt, author, project (JSON string)
   `accept_invite`, `set_member_role`, `remove_member`, `transfer_project`,
   `list_members`, `list_my_projects`) that check the caller's role.
   Clients can't read documents at all. The architecture doc's
-  commenter/listener roles collapse into one `viewer` for now.
+  commenter/listener roles collapse into one `viewer` for now; viewers
+  can comment and chat (milestone 11).
 - **The sync server** verifies each connection's access token against the
   project's JWKS (or legacy HS256 secret) and looks up the role. Viewers
   get a read-only Hocuspocus connection: their updates are dropped, their
@@ -380,6 +381,24 @@ plugin gets the transport (tempo, bar, beat, playing).
   sequenced notes, only when the playhead is before the end (so playing on
   from past it works). It ignores the loop while recording and in a jam.
 
+## Comments and chat (milestone 11)
+
+- Top-level `comments` (`id -> Y.Map {tick, trackId, author, text,
+  createdAt, resolved, editedAt?, replies: Y.Map}`) and `chat`
+  (`id -> {author, text, createdAt}`) maps in the project document. They
+  aren't the song: not in `ProjectJSON`, undo or versions, and a
+  transaction that only touches them doesn't rebuild the snapshot or the
+  engine's copy (`onlyNotesChanged`). Project files carry them as `notes`.
+- Every change is a small message (`NoteOp`), applied by one function
+  (`noteOps.ts`, the same file in the app and the server). Owners and
+  editors apply it to their own document. A viewer's connection is
+  read-only, so their app sends it as a Hocuspocus stateless message and
+  the server applies it with the author taken from the connection's
+  account, never from the message.
+- Authors are `{id, name, color}`: the account's user id when signed in,
+  otherwise a per-machine id. Only an author can edit or delete their
+  comment, reply or message; anyone can resolve a comment.
+
 ## Deliberately simple so far
 
 | Area | Now | Later |
@@ -394,7 +413,8 @@ plugin gets the transport (tempo, bar, beat, playing).
 | Loop and punch ranges | Loop playback; recording plays through the loop; punch in/out by hand | Loop recording with takes, punch range, crossfade at the loop point |
 | Large takes | Raw take read back once to encode | Encode while recording |
 | Sign-in | Emailed code | Google and Apple through the system browser and `collabdaw://auth` |
-| Roles | Owner, editor, viewer | Commenter; per-track permissions |
+| Roles | Owner, editor, viewer (viewers can comment and chat) | Per-track permissions |
+| Comments and chat | Plain text; no mentions or notifications outside the app; no limit on how much is kept; no rate limit on viewers' messages | @mentions with email, attachments, a cap on history |
 | Sync server | One instance; tokens checked at connect, memberships every 15 s | Redis extension for several instances |
 | Storage | No quotas; unreferenced blobs kept | Quotas per project, cleanup after 30 days |
 | Shared transport | Everyone plays independently, except in a jam (play and stop are shared) | Optional follow mode outside jams |

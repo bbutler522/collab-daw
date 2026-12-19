@@ -56,6 +56,10 @@ import {
 } from "./project/automation";
 import type { RangeRequest } from "./project/export";
 import { nextMarker, nextMarkerName, previousMarker, validLoop } from "./project/markers";
+import { type NoteTarget, type NotesJSON, loadNotes, notesJSON, unreadChat } from "./project/notes";
+import { cleanAuthor } from "./project/noteOps";
+import { useNotes } from "./project/useNotes";
+import { ChatPanel, type CommentDraft, CommentsPanel } from "./ui/NotesPanels";
 import { useProjectDoc } from "./project/useProject";
 import type { Id, Peaks, ProjectJSON, TrackKind, Version } from "./project/types";
 import { assetSeconds } from "./project/types";
@@ -87,9 +91,23 @@ interface SavedFile {
   project: ProjectJSON;
   /** Saved versions (milestone 4 and later). */
   versions?: Record<Id, Version>;
+  /** Comments and chat (milestone 11 and later). */
+  notes?: NotesJSON;
 }
 
-type BottomTab = "mixer" | "editor" | "versions";
+type BottomTab = "mixer" | "editor" | "versions" | "comments" | "chat";
+
+const AUTHOR_ID_KEY = "collab-daw:author-id";
+
+/** This machine's id for comments in local projects (signed in, the account's id is used). */
+function localAuthorId(): string {
+  let id = localStorage.getItem(AUTHOR_ID_KEY);
+  if (!id) {
+    id = `local-${crypto.randomUUID()}`;
+    localStorage.setItem(AUTHOR_ID_KEY, id);
+  }
+  return id;
+}
 
 /** Computer keys that play notes in Keys mode: a row of white keys with black keys above. */
 const KEY_NOTES: Record<string, number> = {
@@ -188,6 +206,31 @@ export default function App() {
   useEffect(() => () => session?.destroy(), [session]);
   useEffect(() => session?.setPresence({ user: me }), [session, me]);
 
+  // ------------------------------------------------------ comments, chat
+
+  const notes = useNotes(doc);
+  const [localId] = useState(localAuthorId);
+  const authorId = user?.id ?? localId;
+  const readOnly = isDocReadOnly(doc);
+  const noteTarget: NoteTarget = useMemo(
+    () => ({
+      doc,
+      readOnly,
+      author: cleanAuthor(authorId, me.name, me.color),
+      // Viewers can't write the document; the server applies their notes.
+      send: session
+        ? (op, author) =>
+            session.provider.sendStateless(JSON.stringify({ notes: op, name: author.name, color: author.color }))
+        : undefined,
+    }),
+    [doc, readOnly, authorId, me, session],
+  );
+  const canNote = !readOnly || (session !== null && sessionStatus === "readonly");
+  const [commentDraft, setCommentDraft] = useState<CommentDraft | null>(null);
+  const [focusedComment, setFocusedComment] = useState<Id | null>(null);
+  const [chatSeenAt, setChatSeenAt] = useState(() => Date.now());
+  const unread = unreadChat(notes, chatSeenAt, authorId);
+  const openComments = Object.values(notes.comments).filter((c) => !c.resolved).length;
   // ------------------------------------------------------------ live jam
 
   const [jamOptions, setJamOptions] = useState(loadJamOptions);
@@ -652,6 +695,40 @@ export default function App() {
     engine.seek(Math.max(0, secs)).catch(() => {});
   }, []);
 
+  // While the chat is open, everything in it counts as read.
+  useEffect(() => {
+    if (bottomTab === "chat") setChatSeenAt(Date.now());
+  }, [bottomTab, notes.chat]);
+
+  // The server says when it refused a viewer's comment or message.
+  useEffect(() => {
+    if (!session) return;
+    const onStateless = ({ payload }: { payload: string }) => {
+      try {
+        if (JSON.parse(payload).notes === "refused") flash("The server didn't accept that comment or message.");
+      } catch {
+        // Not ours.
+      }
+    };
+    session.provider.on("stateless", onStateless);
+    return () => {
+      session.provider.off("stateless", onStateless);
+    };
+  }, [session, flash]);
+
+  const startComment = useCallback(() => {
+    const tick = Math.round(tempo.secondsToTick(transport.seconds));
+    const trackId = focusedTrack && project.tracks[focusedTrack] ? focusedTrack : null;
+    setCommentDraft({ tick, trackId });
+    setFocusedComment(null);
+    setBottomTab("comments");
+  }, [tempo, transport.seconds, focusedTrack, project.tracks]);
+
+  const openComment = useCallback((id: Id) => {
+    setFocusedComment(id);
+    setBottomTab("comments");
+  }, []);
+
   // -------------------------------------------------------------- markers
 
   const addMarkerAtPlayhead = useCallback(() => {
@@ -931,6 +1008,7 @@ export default function App() {
       const file = JSON.parse(await engine.readProjectFile(path)) as SavedFile;
       if (file.format !== PROJECT_FILE_FORMAT) throw new Error("not a Collab DAW project");
       const loaded = docFromJSON(file.project, file.versions);
+      loadNotes(loaded.doc, file.notes);
       switchDoc(loaded.doc, loaded.legacyPaths);
       setFilePath(path);
     } catch (e) {
@@ -950,7 +1028,12 @@ export default function App() {
       setProjectName(doc, stripExt(baseName(path)));
     }
     try {
-      const file: SavedFile = { format: PROJECT_FILE_FORMAT, project: docToJSON(doc), versions: versionsJSON(doc) };
+      const file: SavedFile = {
+        format: PROJECT_FILE_FORMAT,
+        project: docToJSON(doc),
+        versions: versionsJSON(doc),
+        notes: notesJSON(doc),
+      };
       await engine.writeProjectFile(path, JSON.stringify(file, null, 2));
       setFilePath(path);
       setDirty(false);
@@ -1028,7 +1111,7 @@ export default function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement;
-      if (target.tagName === "INPUT" && (target as HTMLInputElement).type !== "range") return;
+      if ((target.tagName === "INPUT" && (target as HTMLInputElement).type !== "range") || target.tagName === "TEXTAREA") return;
       const mod = e.metaKey || e.ctrlKey;
       const key = e.key.toLowerCase();
 
@@ -1071,6 +1154,9 @@ export default function App() {
       } else if (key === "m" && !mod && !isDocReadOnly(doc)) {
         e.preventDefault();
         addMarkerAtPlayhead();
+      } else if (key === "c" && !mod && canNote) {
+        e.preventDefault();
+        startComment();
       } else if (key === "l" && !mod) {
         e.preventDefault();
         setLooping((on) => !on);
@@ -1100,6 +1186,8 @@ export default function App() {
     flash,
     addMarkerAtPlayhead,
     jumpToMarker,
+    canNote,
+    startComment,
   ]);
 
   // ---------------------------------------------------------------- render
@@ -1231,6 +1319,10 @@ export default function App() {
         readOnly={isDocReadOnly(doc)}
         looping={looping}
         onAddMarker={addMarkerAtPlayhead}
+        comments={notes.comments}
+        onOpenComment={openComment}
+        onAddComment={canNote ? startComment : undefined}
+        focusedComment={bottomTab === "comments" ? focusedComment : null}
       />
       <section className={`bottom-panel${bottomTab ? " open" : ""}`}>
         <div className="bottom-tabs" role="tablist">
@@ -1239,6 +1331,8 @@ export default function App() {
               ["mixer", "Mixer"],
               ["editor", "Piano roll"],
               ["versions", "Versions"],
+              ["comments", "Comments"],
+              ["chat", "Chat"],
             ] as const
           ).map(([tab, label]) => (
             <button
@@ -1249,6 +1343,8 @@ export default function App() {
               onClick={() => setBottomTab(bottomTab === tab ? null : tab)}
             >
               {label}
+              {tab === "comments" && openComments > 0 && <span className="tab-count">{openComments}</span>}
+              {tab === "chat" && unread > 0 && bottomTab !== "chat" && <span className="tab-count unread">{unread}</span>}
             </button>
           ))}
           <span className="bottom-spacer" />
@@ -1296,11 +1392,27 @@ export default function App() {
         {bottomTab === "versions" && (
           <VersionsPanel doc={doc} author={me.name} onOpenCopy={openVersionCopy} onMessage={flash} />
         )}
+        {bottomTab === "comments" && (
+          <CommentsPanel
+            notes={notes}
+            project={project}
+            tempo={tempo}
+            target={noteTarget}
+            canComment={canNote}
+            draft={commentDraft}
+            onDraft={setCommentDraft}
+            focused={focusedComment}
+            onFocus={setFocusedComment}
+            onSeekTick={(tick) => seek(tempo.tickToSeconds(tick))}
+            onMessage={flash}
+          />
+        )}
+        {bottomTab === "chat" && <ChatPanel notes={notes} target={noteTarget} canChat={canNote} onMessage={flash} />}
       </section>
       <footer className="statusbar">
         <span className={audioInfo?.device ? "ok" : "warn"}>{status}</span>
         <span className="hint">
-          Space play · R record · S split · M marker · , . jump · L loop · ⌘/Ctrl+D duplicate · Del delete · Alt-drag to bypass snap
+          Space play · R record · S split · M marker · C comment · , . jump · L loop · ⌘/Ctrl+D duplicate · Del delete · Alt-drag to bypass snap
         </span>
         {busy && <span className="busy">{busy}</span>}
         {waitingCount > 0 && <span className="busy">Fetching {waitingCount} audio file(s)…</span>}

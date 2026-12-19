@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 
 import type * as Y from "yjs";
 import { engine } from "../engine/bridge";
 import { createProjectDoc, createUndoManager, docToJSON } from "./doc";
+import { onlyNotesChanged } from "./notes";
 import { TempoMap } from "./tempo";
 import type { ProjectJSON } from "./types";
 
@@ -20,7 +21,10 @@ export function useProjectDoc() {
     let snapshot = docToJSON(doc);
     return {
       subscribe(cb: () => void) {
-        const handler = () => {
+        const handler = (tr: Y.Transaction) => {
+          // Comments and chat aren't the song: don't rebuild it (or the
+          // engine's copy) for every message.
+          if (onlyNotesChanged(doc, tr)) return;
           snapshot = docToJSON(doc);
           cb();
         };

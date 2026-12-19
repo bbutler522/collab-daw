@@ -28,6 +28,8 @@ import {
 import { AutomationLane, LANE_HEIGHT } from "./AutomationLane";
 import { MarkerBar } from "./MarkerBar";
 import { sortedMarkers, validLoop } from "../project/markers";
+import type { Comment } from "../project/notes";
+import { CommentPin } from "./CommentPin";
 import { type ArmControl, TrackHeader } from "./TrackHeader";
 import { Waveform } from "./Waveform";
 
@@ -86,6 +88,12 @@ interface Props {
   looping: boolean;
   /** Adds a marker at the playhead. */
   onAddMarker(): void;
+  comments: Record<Id, Comment>;
+  onOpenComment(id: Id): void;
+  /** Starts a comment at the playhead (absent when this person can't comment). */
+  onAddComment?(): void;
+  /** The comment open in the panel, highlighted here. */
+  focusedComment: Id | null;
 }
 
 type DragMode = "move" | "trim-start" | "trim-end";
@@ -464,6 +472,21 @@ export function Timeline(props: Props) {
 
   const loop = validLoop(project);
 
+  /** Open comments on a track (or the whole song, null) as pins. */
+  function pinsFor(trackId: Id | null) {
+    return Object.entries(props.comments)
+      .filter(([id, c]) => (c.trackId ?? null) === trackId && (!c.resolved || id === props.focusedComment))
+      .map(([id, c]) => (
+        <CommentPin
+          key={id}
+          comment={c}
+          x={tickToPx(view, c.tick)}
+          focused={id === props.focusedComment}
+          onOpen={() => props.onOpenComment(id)}
+        />
+      ));
+  }
+
   // Where each track's row starts, for collaborators' pointers.
   const rowTops = new Map<Id, number>();
   {
@@ -480,11 +503,22 @@ export function Timeline(props: Props) {
         <div className="ruler-row">
           <div className="corner">
             <span>Tracks</span>
-            {!props.readOnly && (
-              <button className="add-marker" onClick={props.onAddMarker} title="Add a marker at the playhead (M)">
-                + Marker
-              </button>
-            )}
+            <span className="corner-buttons">
+              {!props.readOnly && (
+                <button className="add-marker" onClick={props.onAddMarker} title="Add a marker at the playhead (M)">
+                  + Marker
+                </button>
+              )}
+              {props.onAddComment && (
+                <button
+                  className="add-marker"
+                  onClick={props.onAddComment}
+                  title="Comment at the playhead, on the selected track (C)"
+                >
+                  + Comment
+                </button>
+              )}
+            </span>
           </div>
           <div className="ruler-stack" style={{ width: contentWidth }}>
             <MarkerBar
@@ -498,7 +532,9 @@ export function Timeline(props: Props) {
               looping={props.looping}
               onSeekTick={(tick) => props.onSeek(tempo.tickToSeconds(tick))}
               readOnly={props.readOnly}
-            />
+            >
+              {pinsFor(null)}
+            </MarkerBar>
             <div
               className="ruler"
               style={{ width: contentWidth, height: RULER_HEIGHT }}
@@ -575,6 +611,7 @@ export function Timeline(props: Props) {
                   {drag && drag.targetTrack === trackId && drag.trackId !== trackId
                     ? renderClip(trackId, track, drag.clipId, drag.orig)
                     : null}
+                  {pinsFor(trackId)}
                   {props.liveTakes
                     ?.filter((t) => t.trackId === trackId)
                     .map((t, i) => (
