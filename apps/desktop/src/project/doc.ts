@@ -19,6 +19,7 @@
 //   master: Y.Map              volumeDb
 //   masterInserts: Y.Map       the master's effects (top level, so two
 //                              people adding the first one can't clash)
+//   masterAutomation: Y.Map    the master's automation points
 //   versions: Y.Map<id, Version>  saved snapshots; not part of undo
 
 import * as Y from "yjs";
@@ -259,7 +260,7 @@ export function docFromJSON(saved: ProjectJSON, savedVersions: Record<Id, Versio
 }
 
 export function createUndoManager(doc: Y.Doc): Y.UndoManager {
-  return new Y.UndoManager([meta(doc), tempoMap(doc), tracks(doc), assets(doc), master(doc), masterInserts(doc)], {
+  return new Y.UndoManager([meta(doc), tempoMap(doc), tracks(doc), assets(doc), master(doc), masterInserts(doc), masterAutomation(doc)], {
     trackedOrigins: new Set([LOCAL_ORIGIN]),
     captureTimeout: 300,
   });

@@ -18,6 +18,7 @@ import {
   addTrack,
   clearLane,
   createProjectDoc,
+  createUndoManager,
   docFromJSON,
   docToJSON,
   moveAutomationPoint,
@@ -34,6 +35,15 @@ const pts = (list: [string, number, number][]): Record<string, AutomationPoint> 
   Object.fromEntries(list.map(([id, tick, value]) => [id, { lane: "volume", tick, value }]));
 
 describe("automation", () => {
+  it("undoes master automation edits", () => {
+    const doc = createProjectDoc();
+    const undo = createUndoManager(doc);
+    addAutomationPoint(doc, null, { lane: "volume", tick: 0, value: -6 });
+    expect(Object.keys(docToJSON(doc).master.automation ?? {})).toHaveLength(1);
+    undo.undo();
+    expect(Object.keys(docToJSON(doc).master.automation ?? {})).toHaveLength(0);
+  });
+
   it("interpolates between points and holds at both ends", () => {
     const sorted = lanePoints(pts([["b", 960, -6], ["a", 0, 0]]), "volume");
     expect(sorted.map(([id]) => id)).toEqual(["a", "b"]);
