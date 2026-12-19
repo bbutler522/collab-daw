@@ -4,6 +4,7 @@ mod commands;
 mod jam;
 mod plugins;
 mod state;
+mod updater;
 
 use state::AppState;
 use std::time::Duration;
@@ -15,6 +16,7 @@ const TRANSPORT_EVENT_INTERVAL: Duration = Duration::from_millis(33);
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(updater::init())
         .setup(|app| {
             // Content-addressed audio cache: imported files are copied here
             // and collaborators' files are downloaded here.

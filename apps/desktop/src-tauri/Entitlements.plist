@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Hardened-runtime entitlements for the signed macOS build. Tauri signs the
+  app and the plugin host sidecar with this same file.
+  - audio-input: recording from a microphone or interface.
+  - disable-library-validation: the plugin host loads third-party CLAP and
+    VST3 bundles signed by other developers (or not at all).
+  - allow-unsigned-executable-memory, allow-jit: some plugins generate code
+    at run time; other DAWs ship these for the same reason.
+-->
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.device.audio-input</key>
+    <true/>
+    <key>com.apple.security.cs.disable-library-validation</key>
+    <true/>
+    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+    <true/>
+    <key>com.apple.security.cs.allow-jit</key>
+    <true/>
+</dict>
+</plist>

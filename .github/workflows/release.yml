@@ -1,0 +1,224 @@
+# Installable desktop builds: a universal macOS .dmg/.app and Windows
+# installers (NSIS .exe and .msi), each with the plugin host sidecar.
+#
+# - Tag vX.Y.Z: builds, uploads to a draft GitHub Release, then publishes it
+#   once every platform succeeded (with latest.json for the auto-updater).
+# - Run workflow (Actions tab): builds and keeps the installers as workflow
+#   artifacts, no release.
+# - Pull requests that change the packaging: same as a manual run, so this
+#   file can't silently break before the next tag.
+#
+# Signing, notarization and the updater turn on as their secrets are added;
+# without any secrets the builds are unsigned but work. See docs/releasing.md.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/release-config.mjs
+      - scripts/stage-plugin-host.sh
+      - scripts/fetch-vst3-sdk.sh
+      - apps/desktop/src-tauri/Entitlements.plist
+      - apps/desktop/src-tauri/Info.plist
+      - apps/desktop/src-tauri/tauri.plugins.conf.json
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: write
+
+env:
+  VST3_SDK_TAG: v3.8.1_build_84
+
+jobs:
+  create-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    outputs:
+      id: ${{ steps.release.outputs.id }}
+    steps:
+      - id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          prerelease=false
+          case "$TAG" in *-*) prerelease=true ;; esac
+          # Reuse the draft if this tag's build is being re-run.
+          id=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$TAG\") | .id" | head -n1)
+          if [ -z "$id" ]; then
+            id=$(gh api "repos/$GITHUB_REPOSITORY/releases" \
+              -f tag_name="$TAG" -f name="Collab DAW ${TAG#v}" \
+              -F draft=true -F prerelease=$prerelease -F generate_release_notes=true \
+              --jq .id)
+          fi
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: create-release
+    # Run on manual runs and pull requests too, where create-release is skipped.
+    if: ${{ !cancelled() && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS (universal)
+            os: macos-latest
+            target: universal-apple-darwin
+            rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
+          - name: Windows (x64)
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            rust-targets: x86_64-pc-windows-msvc
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust-targets }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      # Only secrets that are set reach the environment: the Tauri bundler
+      # treats a variable that is present but empty as configured.
+      - name: Signing and updater secrets
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_ARTIFACT_SIGNING_ENDPOINT: ${{ secrets.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          AZURE_ARTIFACT_SIGNING_ACCOUNT: ${{ secrets.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
+          AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE: ${{ secrets.AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY || secrets.TAURI_UPDATER_PUBKEY }}
+          UPDATER_ENDPOINT: ${{ vars.UPDATER_ENDPOINT }}
+          OS: ${{ runner.os }}
+        run: |
+          export_var() {
+            local name=$1 value=${!1:-}
+            [ -n "$value" ] || return 0
+            local eof="EOF_$(openssl rand -hex 8)"
+            printf '%s<<%s\n%s\n%s\n' "$name" "$eof" "$value" "$eof" >> "$GITHUB_ENV"
+          }
+          # The updater is all or nothing; release-config.mjs checks the pair.
+          for v in TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD TAURI_UPDATER_PUBKEY UPDATER_ENDPOINT; do
+            export_var "$v"
+          done
+          if [ "$OS" = macOS ] && [ -n "$APPLE_CERTIFICATE" ]; then
+            for v in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
+                     APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID APPLE_API_KEY APPLE_API_ISSUER; do
+              export_var "$v"
+            done
+            if [ -n "$APPLE_API_PRIVATE_KEY" ]; then
+              key="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY}.p8"
+              printf '%s\n' "$APPLE_API_PRIVATE_KEY" > "$key"
+              echo "APPLE_API_KEY_PATH=$key" >> "$GITHUB_ENV"
+            fi
+          fi
+          if [ "$OS" = Windows ]; then
+            if [ -n "$AZURE_CLIENT_ID" ]; then
+              for v in AZURE_CLIENT_ID AZURE_CLIENT_SECRET AZURE_TENANT_ID AZURE_ARTIFACT_SIGNING_ENDPOINT \
+                       AZURE_ARTIFACT_SIGNING_ACCOUNT AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE; do
+                export_var "$v"
+              done
+            elif [ -n "$WINDOWS_CERTIFICATE" ]; then
+              export_var WINDOWS_CERTIFICATE
+              export_var WINDOWS_CERTIFICATE_PASSWORD
+            fi
+          fi
+
+      - name: Import Windows code signing certificate
+        if: runner.os == 'Windows' && env.WINDOWS_CERTIFICATE != ''
+        shell: pwsh
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP "signing.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+          $password = ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
+          $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password
+          Remove-Item $pfx
+          "WINDOWS_CERTIFICATE_THUMBPRINT=$($cert.Thumbprint)" >> $env:GITHUB_ENV
+
+      - name: Install Azure Artifact Signing CLI
+        if: runner.os == 'Windows' && env.AZURE_CLIENT_ID != ''
+        run: cargo install --locked artifact-signing-cli
+
+      - name: VST3 SDK
+        run: bash scripts/fetch-vst3-sdk.sh
+
+      - name: Plugin host sidecar
+        run: TARGET=${{ matrix.target }} bash scripts/stage-plugin-host.sh
+
+      - name: Frontend dependencies
+        working-directory: apps/desktop
+        run: npm ci
+
+      - name: Release config
+        id: config
+        env:
+          APP_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+        run: |
+          node scripts/release-config.mjs ${{ matrix.target }}
+          cat apps/desktop/src-tauri/tauri.release.conf.json
+
+      - name: Build and bundle
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          # Where the app finds its backend (docs/deployment.md). Unset, it
+          # falls back to a local Supabase and sync server.
+          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_KEY: ${{ vars.VITE_SUPABASE_KEY }}
+          VITE_SYNC_URL: ${{ vars.VITE_SYNC_URL }}
+        with:
+          projectPath: apps/desktop
+          tauriScript: npm run tauri
+          args: >-
+            --target ${{ matrix.target }}
+            --config src-tauri/tauri.release.conf.json
+            ${{ steps.config.outputs.updater == 'true' && '--features updater' || '' }}
+          releaseId: ${{ needs.create-release.outputs.id }}
+          updaterJsonPreferNsis: true
+          uploadWorkflowArtifacts: true
+          workflowArtifactNamePattern: collab-daw-[platform]-[arch]-[bundle]
+
+  publish:
+    needs: [create-release, build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          ID: ${{ needs.create-release.outputs.id }}
+        run: gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$ID" -F draft=false --jq .html_url

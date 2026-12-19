@@ -10,6 +10,8 @@ CLAP/VST3 plugins, and named versions, all of which several people can edit
 live. People sign in, own their projects and invite others to edit or just
 listen, and can jam together in real time. See [docs/architecture.md](docs/architecture.md),
 [docs/plugins.md](docs/plugins.md) and [docs/deployment.md](docs/deployment.md).
+Installers for macOS and Windows are built by the Release workflow; see
+[docs/releasing.md](docs/releasing.md).
 
 ## What works
 
