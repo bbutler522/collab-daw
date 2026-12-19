@@ -17,12 +17,39 @@ jobs:
       - name: System libraries for Tauri and audio
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libasound2-dev libayatana-appindicator3-dev librsvg2-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libasound2-dev libayatana-appindicator3-dev librsvg2-dev libxkbcommon-x11-0 xvfb
       - name: Placeholder frontend build for tauri::generate_context
         run: mkdir -p apps/desktop/dist && echo '<html></html>' > apps/desktop/dist/index.html
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      # Under Xvfb so the plugin editor test opens a real window.
+      - run: xvfb-run -a cargo test --workspace
+
+  # The plugin host with the VST3 shim, tested against Steinberg's example
+  # plugins (built from the SDK, without VSTGUI).
+  vst3:
+    runs-on: ubuntu-latest
+    env:
+      VST3_SDK_TAG: v3.8.1_build_84
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y cmake ninja-build libxkbcommon-x11-0
+      - name: VST3 SDK and its example plugins
+        run: |
+          git clone --depth 1 --branch "$VST3_SDK_TAG" https://github.com/steinbergmedia/vst3sdk.git third_party/vst3sdk
+          git -C third_party/vst3sdk submodule update --init --depth 1 base cmake pluginterfaces public.sdk
+          cmake -S third_party/vst3sdk -B vst3build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DSMTG_ENABLE_VSTGUI_SUPPORT=OFF -DSMTG_ENABLE_VST3_HOSTING_EXAMPLES=OFF \
+            -DSMTG_RUN_VST_VALIDATOR=OFF -DSMTG_CREATE_PLUGIN_LINK=OFF
+          cmake --build vst3build --target adelay mda-vst3
+      - run: cargo clippy -p daw-plugin-host --all-targets -- -D warnings
+      - run: cargo test -p daw-plugin-host
+        env:
+          CDAW_TEST_VST3_DIR: ${{ github.workspace }}/vst3build/VST3/Release
 
   frontend:
     runs-on: ubuntu-latest

@@ -85,6 +85,8 @@ pub struct AppState {
     pub input: Mutex<Option<Input>>,
     pub take: Mutex<Option<ActiveTake>>,
     pub midi_input: Mutex<Option<MidiInputHandle>>,
+    /// Plugin scanning; the engine hosts the plugins themselves.
+    pub plugins: crate::plugins::Plugins,
     _output: Output,
 }
 
@@ -96,7 +98,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl AppState {
     /// Opens the default audio device, falling back to a silent clock so the
     /// app still works on machines with no output.
-    pub fn start(cache: AssetCache, takes_dir: PathBuf) -> Self {
+    pub fn start(cache: AssetCache, takes_dir: PathBuf, plugins: crate::plugins::Plugins) -> Self {
         let (engine, info, output) = match daw_engine::output::start_default_output() {
             Ok((engine, handle)) => (
                 engine,
@@ -130,6 +132,7 @@ impl AppState {
             input: Mutex::new(None),
             take: Mutex::new(None),
             midi_input: Mutex::new(None),
+            plugins,
             _output: output,
         }
     }

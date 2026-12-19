@@ -85,6 +85,7 @@ mod tests {
             left: &mut l,
             right: &mut r,
             sample_rate: 1000,
+            transport: &Default::default(),
         });
         assert_eq!(l[0], 0.0, "fully wet: no dry signal");
         assert_eq!(l[100], 1.0, "first repeat at 100 ms");

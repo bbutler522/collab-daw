@@ -17,6 +17,7 @@ tauri-build = { version = "2.8", features = [] }
 daw-model.workspace = true
 daw-engine.workspace = true
 daw-assets.workspace = true
+daw-plugin-ipc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 log.workspace = true

@@ -6,7 +6,7 @@
 
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { Asset, Note, Peaks, ProjectJSON } from "../project/types";
+import type { Asset, Note, Peaks, PluginFormat, ProjectJSON } from "../project/types";
 
 export interface TransportState {
   playing: boolean;
@@ -116,6 +116,89 @@ export const isNotCached = (e: unknown) => /not in the local cache/.test(String(
 /** Error text when nobody has uploaded the asset yet. */
 export const isNotOnServer = (e: unknown) => /not on the server/.test(String(e));
 
+// ---------------------------------------------------------------- plugins
+
+/** A plugin found on this machine. */
+export interface PluginInfo {
+  format: PluginFormat;
+  id: string;
+  name: string;
+  vendor: string;
+  version: string;
+  path: string;
+  /** Takes notes and makes sound (else an effect). */
+  instrument: boolean;
+  features: string[];
+}
+
+export interface ScanFailure {
+  path: string;
+  error: string;
+}
+
+export interface PluginList {
+  /** False when the plugin host is missing from the install. */
+  hostFound: boolean;
+  scanning: boolean;
+  plugins: PluginInfo[];
+  failures: ScanFailure[];
+}
+
+export interface ParamInfo {
+  id: number;
+  name: string;
+  module: string;
+  min: number;
+  max: number;
+  default: number;
+  value: number;
+  stepped: boolean;
+  automatable: boolean;
+  hidden: boolean;
+}
+
+export type SlotStatus =
+  | { state: "loading" }
+  | { state: "ready"; hasEditor: boolean; latencyFrames: number }
+  | { state: "missing" }
+  | { state: "failed"; error: string }
+  | { state: "crashed" };
+
+export interface SlotInfo {
+  slot: string;
+  key: string;
+  status: SlotStatus;
+  params: ParamInfo[];
+}
+
+export type PluginEvent =
+  | { type: "status"; slot: string; status: SlotStatus }
+  /** The plugin changed one of its parameters itself. */
+  | { type: "param"; slot: string; id: number; value: number }
+  | { type: "gesture"; slot: string; id: number; begin: boolean }
+  /** State beyond the parameters changed. */
+  | { type: "stateDirty"; slot: string }
+  /** Its parameter list changed. */
+  | { type: "paramsChanged"; slot: string }
+  | { type: "editorClosed"; slot: string };
+
+export interface PluginSummary {
+  /** Tracks playing their frozen render on this machine. */
+  frozen: string[];
+  /** Slots that missed real-time deadlines, with how many blocks. */
+  late: [string, number][];
+}
+
+export interface SavedState {
+  stateKey: string;
+  sha256: string;
+  params: Record<string, number>;
+}
+
+export interface FrozenTrack extends LoadedAudio {
+  throughInsert: string | null;
+}
+
 export interface EngineBridge {
   readonly native: boolean;
   audioInfo(): Promise<AudioInfo>;
@@ -159,6 +242,32 @@ export interface EngineBridge {
   onTransport(cb: (t: TransportState) => void): () => void;
   readProjectFile(path: string): Promise<string>;
   writeProjectFile(path: string, contents: string): Promise<void>;
+
+  /** Plugins found by the last scan. */
+  pluginList(): Promise<PluginList>;
+  /** Scans for new and changed plugins (`force`: all of them again). */
+  rescanPlugins(force: boolean): Promise<PluginList>;
+  pluginSlots(): Promise<SlotInfo[]>;
+  pluginParams(slot: string): Promise<ParamInfo[]>;
+  /** Opens the plugin's own window; resolves false if it has none. */
+  openPluginEditor(slot: string, title: string): Promise<boolean>;
+  closePluginEditor(slot: string): Promise<void>;
+  /** Restarts a crashed plugin from the document's state. */
+  reloadPlugin(slot: string): Promise<void>;
+  /** Captures a plugin's full state into the asset cache. */
+  savePluginState(slot: string): Promise<SavedState>;
+  /** Renders a track through its plugins into a new asset. */
+  freezeTrack(project: ProjectJSON, trackId: string): Promise<FrozenTrack>;
+  onPluginEvent(cb: (e: PluginEvent) => void): () => void;
+  onPluginSummary(cb: (s: PluginSummary) => void): () => void;
+  onPluginList(cb: (l: PluginList) => void): () => void;
+  /** Each file the scanner is about to open. */
+  onPluginScan(cb: (path: string) => void): () => void;
+}
+
+function subscribe<T>(event: string, cb: (payload: T) => void): () => void {
+  const unlisten = listen<T>(event, (e) => cb(e.payload));
+  return () => void unlisten.then((f) => f());
 }
 
 const tauriBridge: EngineBridge = {
@@ -192,6 +301,19 @@ const tauriBridge: EngineBridge = {
   },
   readProjectFile: (path) => invoke("read_project_file", { path }),
   writeProjectFile: (path, contents) => invoke("write_project_file", { path, contents }),
+  pluginList: () => invoke("plugin_list"),
+  rescanPlugins: (force) => invoke("plugin_rescan", { force }),
+  pluginSlots: () => invoke("plugin_slots"),
+  pluginParams: (slot) => invoke("plugin_params", { slot }),
+  openPluginEditor: (slot, title) => invoke("plugin_open_editor", { slot, title }),
+  closePluginEditor: (slot) => invoke("plugin_close_editor", { slot }),
+  reloadPlugin: (slot) => invoke("plugin_reload", { slot }),
+  savePluginState: (slot) => invoke("plugin_save_state", { slot }),
+  freezeTrack: (project, trackId) => invoke("freeze_track", { project, trackId }),
+  onPluginEvent: (cb) => subscribe("plugin", cb),
+  onPluginSummary: (cb) => subscribe("plugin-summary", cb),
+  onPluginList: (cb) => subscribe("plugin-list", cb),
+  onPluginScan: (cb) => subscribe<{ path: string }>("plugin-scan", (p) => cb(p.path)),
 };
 
 function browserBridge(): EngineBridge {
@@ -241,6 +363,19 @@ function browserBridge(): EngineBridge {
     },
     readProjectFile: unavailable,
     writeProjectFile: unavailable,
+    pluginList: async () => ({ hostFound: false, scanning: false, plugins: [], failures: [] }),
+    rescanPlugins: async () => ({ hostFound: false, scanning: false, plugins: [], failures: [] }),
+    pluginSlots: async () => [],
+    pluginParams: unavailable,
+    openPluginEditor: unavailable,
+    closePluginEditor: async () => {},
+    reloadPlugin: async () => {},
+    savePluginState: unavailable,
+    freezeTrack: unavailable,
+    onPluginEvent: () => () => {},
+    onPluginSummary: () => () => {},
+    onPluginList: () => () => {},
+    onPluginScan: () => () => {},
   };
 }
 

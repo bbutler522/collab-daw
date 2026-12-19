@@ -635,6 +635,32 @@ button.primary:hover:not(:disabled) { background: #075985; }
 .param input[type="range"] { width: 100%; accent-color: var(--accent); }
 .param select { grid-column: 2 / 4; }
 
+/* -------------------------------------------------------------- plugins */
+
+.insert-name { display: flex; align-items: center; }
+.insert-label { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.slot-badge {
+  flex: none;
+  margin-left: 4px;
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 10px;
+  background: #1f2937;
+  color: var(--muted);
+}
+.slot-badge.missing, .slot-badge.failed, .slot-badge.crashed { background: #3b1d1d; color: var(--danger); }
+.slot-badge.frozen { background: #0c2a3d; color: #7dd3fc; }
+.instrument-choice { width: 100%; font-size: 11px; }
+.plugin-panel { width: 340px; }
+.plugin-panel .device-editor-head { flex-wrap: wrap; justify-content: flex-start; gap: 6px; }
+.plugin-panel .device-editor-head strong { flex: 1 1 100%; }
+.plugin-panel .device-editor-head .icon-button { margin-left: auto; }
+.plugin-panel .device-editor-head button { font-size: 11px; padding: 2px 6px; }
+.plugin-meta { font-size: 11px; color: var(--muted); }
+.plugin-status { font-size: 11px; color: var(--muted); flex: 1 1 100%; }
+.plugin-status.missing, .plugin-status.failed, .plugin-status.crashed { color: var(--danger); }
+.param-filter { width: 100%; margin-bottom: 6px; }
+
 /* ---------------------------------------------------------- piano roll */
 
 .piano-roll { flex: 1; display: flex; flex-direction: column; min-height: 0; }

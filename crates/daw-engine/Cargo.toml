@@ -14,6 +14,7 @@ device = ["dep:cpal", "dep:midir"]
 
 [dependencies]
 daw-model.workspace = true
+daw-plugin-ipc.workspace = true
 thiserror.workspace = true
 log.workspace = true
 serde.workspace = true
@@ -23,3 +24,7 @@ flacenc = { version = "0.5", default-features = false, features = ["par"] }
 sha2 = "0.10"
 cpal = { version = "0.18", optional = true }
 midir = { version = "0.11", optional = true }
+
+[dev-dependencies]
+# Built so its .clap file exists when the plugin tests run.
+daw-test-plugin = { path = "../daw-test-plugin" }

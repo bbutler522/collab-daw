@@ -1,6 +1,7 @@
 //! Tauri shell: wires the web UI to the audio engine.
 
 mod commands;
+mod plugins;
 mod state;
 
 use state::AppState;
@@ -22,18 +23,33 @@ pub fn run() {
             let state = AppState::start(
                 daw_assets::AssetCache::new(data_dir.join("assets")),
                 takes_dir,
+                plugins::Plugins::new(&data_dir),
             );
+            plugins::configure_engine(&state, data_dir.join("plugin-state"));
             app.manage(state);
+
+            // Pick up plugins installed since the last run.
+            let scan = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = plugins::rescan(scan, false).await {
+                    log::warn!("plugin scan: {e}");
+                }
+            });
 
             // Publish transport state ~30 times a second.
             let handle = app.handle().clone();
             std::thread::Builder::new()
                 .name("transport-events".into())
-                .spawn(move || loop {
-                    std::thread::sleep(TRANSPORT_EVENT_INTERVAL);
-                    let transport = handle.state::<AppState>().transport();
-                    if handle.emit("transport", transport).is_err() {
-                        break;
+                .spawn(move || {
+                    let mut plugin_summary = plugins::PluginSummary::default();
+                    loop {
+                        std::thread::sleep(TRANSPORT_EVENT_INTERVAL);
+                        let transport = handle.state::<AppState>().transport();
+                        if handle.emit("transport", transport).is_err() {
+                            break;
+                        }
+                        // Plugin loads, crashes and knob turns in editors.
+                        plugins::pump(&handle, &mut plugin_summary);
                     }
                 })?;
             Ok(())
@@ -60,6 +76,15 @@ pub fn run() {
             commands::seek,
             commands::read_project_file,
             commands::write_project_file,
+            plugins::plugin_list,
+            plugins::plugin_rescan,
+            plugins::plugin_slots,
+            plugins::plugin_params,
+            plugins::plugin_open_editor,
+            plugins::plugin_close_editor,
+            plugins::plugin_reload,
+            plugins::plugin_save_state,
+            plugins::freeze_track,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Collab DAW");

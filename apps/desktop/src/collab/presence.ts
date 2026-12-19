@@ -5,6 +5,7 @@
 import { useEffect, useState } from "react";
 import type { Awareness } from "y-protocols/awareness";
 import type { TempoMap } from "../project/tempo";
+import type { PluginPresence } from "../project/plugins";
 import type { Id } from "../project/types";
 
 export interface LocalPresence {
@@ -20,6 +21,11 @@ export interface LocalPresence {
    * input will record onto, so it lives here and not in the document.
    */
   recording?: { armed: Id[]; active: boolean; startTick: number | null } | null;
+  /**
+   * Which of the project's plugins they lack, and whether they can render
+   * freezes. Decides who keeps frozen renders up to date.
+   */
+  plugins?: PluginPresence | null;
 }
 
 export interface Peer extends LocalPresence {

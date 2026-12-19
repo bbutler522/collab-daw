@@ -3,6 +3,7 @@
 use crate::arrangement::{Arrangement, Meters};
 use crate::decode::{self, DecodeError};
 use crate::input::InputShared;
+use crate::plugins::{PluginEvent, PluginManager};
 use crate::recording::RecordMarks;
 use crate::renderer::{
     Command, CountIn, MidiEvent, RecordedMidi, Renderer, Shared, TransportState,
@@ -60,6 +61,10 @@ pub struct Engine {
     midi_recorded: Consumer<RecordedMidi>,
     /// Live MIDI collected during the current take.
     midi_take: Vec<RecordedMidi>,
+    /// Hosted plugins in the project.
+    plugins: PluginManager,
+    /// Tracks the last compile played from their frozen render.
+    frozen: Vec<String>,
 }
 
 impl Engine {
@@ -91,6 +96,8 @@ impl Engine {
             meters: Arc::default(),
             midi_recorded: midi_rx,
             midi_take: Vec::new(),
+            plugins: PluginManager::new(sample_rate),
+            frozen: Vec::new(),
         };
         (engine, renderer)
     }
@@ -136,22 +143,77 @@ impl Engine {
         self.assets.insert(id, audio);
         if let Some(project) = self.project.take() {
             // Can only fail if the queue is full; the next edit retries.
-            let _ = self.set_project(&project);
+            let _ = self.compile(&project);
         }
     }
 
-    /// Compiles the project and hands it to the audio thread.
+    /// Compiles the project and hands it to the audio thread. Plugins are
+    /// started and updated to match first.
     pub fn set_project(&mut self, project: &Project) -> Result<(), EngineError> {
+        self.plugins.sync(project);
+        self.compile(project)
+    }
+
+    fn compile(&mut self, project: &Project) -> Result<(), EngineError> {
         self.collect_garbage();
         let arrangement = Arrangement::compile(
             project,
             &self.assets,
             self.sample_rate,
             self.midi_target.as_deref(),
+            &self.plugins,
         );
         self.meters = Arc::clone(&arrangement.meters);
+        self.frozen = arrangement
+            .frozen_tracks()
+            .into_iter()
+            .map(String::from)
+            .collect();
         self.project = Some(project.clone());
         self.send(Command::SetArrangement(Box::new(arrangement)))
+    }
+
+    /// Hands a compiled arrangement straight to the audio thread (offline
+    /// rendering).
+    pub(crate) fn install(&mut self, arrangement: Arrangement) -> Result<(), EngineError> {
+        self.meters = Arc::clone(&arrangement.meters);
+        self.send(Command::SetArrangement(Box::new(arrangement)))
+    }
+
+    /// The hosted plugins.
+    pub fn plugins(&self) -> &PluginManager {
+        &self.plugins
+    }
+
+    pub fn plugins_mut(&mut self) -> &mut PluginManager {
+        &mut self.plugins
+    }
+
+    /// Collects plugin loads and events (call regularly). Recompiles when a
+    /// plugin became ready or went away.
+    pub fn poll_plugins(&mut self) -> Vec<PluginEvent> {
+        let (events, recompile) = self.plugins.poll();
+        if recompile {
+            if let Some(project) = self.project.take() {
+                let _ = self.compile(&project);
+            }
+        }
+        events
+    }
+
+    /// Restarts a crashed plugin and recompiles once it's back.
+    pub fn reload_plugin(&mut self, slot: &str) {
+        self.plugins.reload(slot);
+    }
+
+    /// Track ids playing their frozen render on this machine.
+    pub fn frozen_tracks(&self) -> &[String] {
+        &self.frozen
+    }
+
+    /// Decoded audio by asset id (cheap: shared buffers).
+    pub fn assets(&self) -> &HashMap<String, Arc<AudioData>> {
+        &self.assets
     }
 
     /// Routes live MIDI to `track_id` (an instrument track), or nowhere.
@@ -161,7 +223,7 @@ impl Engine {
         }
         self.midi_target = track_id;
         match self.project.take() {
-            Some(project) => self.set_project(&project),
+            Some(project) => self.compile(&project),
             None => Ok(()),
         }
     }

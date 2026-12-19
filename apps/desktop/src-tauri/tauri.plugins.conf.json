@@ -1,0 +1,5 @@
+{
+  "bundle": {
+    "externalBin": ["binaries/collab-daw-plugin-host"]
+  }
+}
