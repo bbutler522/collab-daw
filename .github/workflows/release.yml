@@ -193,7 +193,7 @@ jobs:
           cat apps/desktop/src-tauri/tauri.release.conf.json
 
       - name: Build and bundle
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
