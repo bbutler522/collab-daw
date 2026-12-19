@@ -27,6 +27,7 @@ import type { Config } from "./config.js";
 import { Access, AssetIndex, type Role, canEdit, createPool } from "./db.js";
 import { type DocStore, PgDocStore } from "./docStore.js";
 import { JamRooms } from "./jam.js";
+import { CloudflareTurn } from "./turn.js";
 import { isProjectId } from "./names.js";
 
 /** Per-connection context, set when the connection is authenticated. */
@@ -67,6 +68,8 @@ function reconnect(connection: { webSocket: { close(code?: number, reason?: stri
 export interface ServerDeps {
   pool?: pg.Pool;
   authenticate?: Authenticator;
+  /** Overrides the Cloudflare TURN client made from config (tests). */
+  cloudflareTurn?: CloudflareTurn | null;
 }
 
 export function createCollabServer(config: Config, deps: ServerDeps = {}): CollabServer {
@@ -79,7 +82,14 @@ export function createCollabServer(config: Config, deps: ServerDeps = {}): Colla
   const blobs: BlobStore = config.s3
     ? new S3BlobStore(config.s3, config.maxAssetBytes)
     : new FsBlobStore(join(config.dataDir, "assets"), config.maxAssetBytes);
-  const jams = new JamRooms(config.jam);
+  // Credentials last twice the TTL players are promised, renewed halfway.
+  const cloudflareTurn =
+    deps.cloudflareTurn !== undefined
+      ? deps.cloudflareTurn
+      : config.jam.cloudflareTurn
+        ? new CloudflareTurn({ ...config.jam.cloudflareTurn, ttlSeconds: 2 * config.jam.turnTtlSeconds })
+        : null;
+  const jams = new JamRooms(config.jam, cloudflareTurn);
 
   const server = new Server<ConnectionContext>({
     port: config.port,
@@ -177,6 +187,7 @@ export function createCollabServer(config: Config, deps: ServerDeps = {}): Colla
     jams,
     async listen() {
       await server.listen();
+      cloudflareTurn?.start();
       timer = setInterval(() => {
         if (checking) return;
         checking = true;
@@ -195,6 +206,7 @@ export function createCollabServer(config: Config, deps: ServerDeps = {}): Colla
     },
     async destroy() {
       if (timer) clearInterval(timer);
+      cloudflareTurn?.stop();
       // Flushes pending document stores before the pool goes away.
       await server.destroy();
       if (ownsPool) await pool.end();

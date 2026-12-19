@@ -102,3 +102,25 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+      # The deploy workflow's preflight check (src/check.ts), against the same
+      # local services plus a coturn relay and a stand-in JWKS endpoint.
+      - name: Configuration check
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:54322/postgres?options=-c%20role%3Dcollab_sync
+          SUPABASE_URL: http://127.0.0.1:54399
+          S3_BUCKET: check
+          S3_ENDPOINT: http://127.0.0.1:7070
+          S3_REGION: us-east-1
+          S3_ACCESS_KEY_ID: testkey
+          S3_SECRET_ACCESS_KEY: testsecret123
+          TURN_URLS: turn:127.0.0.1:3478?transport=udp
+          TURN_SECRET: ci-turn-secret
+        run: |
+          mkdir -p /tmp/s3data/check /tmp/jwks/auth/v1/.well-known
+          echo '{"keys":[{"kty":"EC"}]}' > /tmp/jwks/auth/v1/.well-known/jwks.json
+          (cd /tmp/jwks && python3 -m http.server 54399 > /dev/null 2>&1 &)
+          docker run -d --name coturn --network host coturn/coturn:4.7 -n --listening-ip=127.0.0.1 \
+            --relay-ip=127.0.0.1 --external-ip=127.0.0.1 --use-auth-secret --static-auth-secret="$TURN_SECRET" \
+            --realm=ci.test --no-tls --no-dtls --no-cli --min-port=49160 --max-port=49200
+          sleep 3
+          node dist/check.js

@@ -44,8 +44,11 @@ The same environment variables as in CI switch on signing locally.
 ## Backend addresses
 
 Release builds bake in where the backend is (see
-[deployment.md](deployment.md)). Set these as repository **variables** (not
-secrets; the Supabase key is the public publishable key):
+[deployment.md](deployment.md)). Once the backend's repository settings
+exist (`SUPABASE_PROJECT_REF`, `SUPABASE_ACCESS_TOKEN`, `FLY_APP`), the
+workflow works the addresses out itself (`scripts/deploy/backend-env.mjs`).
+To override them, e.g. for a custom domain, set these repository
+**variables**; the Supabase key is the public publishable key:
 
 | Variable | Value |
 |---|---|
@@ -53,9 +56,10 @@ secrets; the Supabase key is the public publishable key):
 | `VITE_SUPABASE_KEY` | The Supabase publishable key |
 | `VITE_SYNC_URL` | `wss://<your sync host>` |
 
-Without them the installers look for a local Supabase and sync server, so
-sign-in won't work for anyone else until they change it under
-*Share > Servers*.
+With none of it set the installers look for a local Supabase and sync
+server, so sign-in won't work for anyone else until they change it under
+*Share > Servers*. A half-configured backend fails the build rather than
+shipping an app that can't sign in.
 
 ## Without any secrets
 
