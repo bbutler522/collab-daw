@@ -1,6 +1,7 @@
 //! Tauri shell: wires the web UI to the audio engine.
 
 mod commands;
+mod export;
 mod jam;
 mod plugins;
 mod state;
@@ -31,6 +32,7 @@ pub fn run() {
             plugins::configure_engine(&state, data_dir.join("plugin-state"));
             app.manage(state);
             app.manage(jam::Jam::default());
+            app.manage(export::Exports::default());
 
             // Pick up plugins installed since the last run.
             let scan = app.handle().clone();
@@ -89,6 +91,9 @@ pub fn run() {
             plugins::plugin_reload,
             plugins::plugin_save_state,
             plugins::freeze_track,
+            export::export_audio,
+            export::export_cancel,
+            export::bounce_mix,
             jam::jam_start,
             jam::jam_stop,
             jam::jam_offer,

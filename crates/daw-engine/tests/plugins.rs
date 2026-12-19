@@ -478,3 +478,51 @@ fn freezing_an_effect_chain_covers_inserts_up_to_the_last_plugin() {
     let sub = daw_engine::freeze::freeze_project(&p, "t", Some("g")).unwrap();
     assert_eq!(sub.tracks["t"].inserts.len(), 1);
 }
+
+#[test]
+fn export_renders_through_plugins_and_reports_missing_ones() {
+    use daw_engine::export::{self, OfflinePlugins, RenderRange};
+    use std::sync::atomic::AtomicBool;
+    // A gain plugin at -6 dB on the track, and one on the master that
+    // isn't installed.
+    let mut p = dc_project(vec![("g", plugin_insert(TEST_GAIN, &[("0", -6.0206)]))]);
+    p.master
+        .inserts
+        .insert("gone".into(), plugin_insert("not.installed", &[]));
+    let assets = [(
+        "dc".to_string(),
+        Arc::new(AudioData::new(RATE, vec![vec![0.5; RATE as usize * 4]])),
+    )]
+    .into_iter()
+    .collect();
+    let offline = OfflinePlugins {
+        host: Some(host_binary()),
+        registry: registry(),
+        resolve_state: Arc::new(|_| None),
+    };
+    let cancel = AtomicBool::new(false);
+    let manager = offline.load(&p, RATE, &cancel).unwrap();
+    let warnings = export::warnings(&p, &assets, &manager);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("not.installed on the master"),
+        "{warnings:?}"
+    );
+    let range = RenderRange {
+        start_tick: 0,
+        end_tick: Some(960 * 2),
+        tail: false,
+    };
+    let [l, r] = export::render(&p, &assets, RATE, &manager, range, &cancel, &mut |_| {}).unwrap();
+    assert_eq!(l.len(), RATE as usize);
+    // The plugin halves it (balance pan leaves the centre at unity).
+    let expect = 0.25 * daw_engine::arrangement::pan_gains(0.0).0;
+    assert!(
+        (l[20_000] - expect).abs() < 1e-3,
+        "{} vs {expect}",
+        l[20_000]
+    );
+    assert!((r[20_000] - expect).abs() < 1e-3);
+    let mut manager = manager;
+    manager.shutdown();
+}

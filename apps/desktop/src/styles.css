@@ -820,3 +820,27 @@ button.danger { color: var(--danger); }
 .jam-level.on { background: #34d399; }
 .jam-warn { color: #fbbf24; }
 .jam-note { color: #60a5fa !important; }
+
+/* -------------------------------------------------------------- export */
+
+.export-setup { position: relative; display: inline-block; }
+.export-popover { width: 380px; max-height: calc(100vh - 80px); overflow-y: auto; }
+.export-popover label.check { flex-direction: row; align-items: center; gap: 6px; font-size: 12px; color: var(--text); }
+.export-popover .row label { flex: 1; }
+.export-popover .row.spread { justify-content: space-between; }
+.export-popover .stem-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 160px;
+  overflow-y: auto;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.export-progress { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.export-progress .bar { flex: 1; height: 6px; background: #05080e; border-radius: 3px; overflow: hidden; }
+.export-progress .bar div { height: 100%; background: var(--accent); transition: width 0.2s; }
+.export-error { white-space: pre-line; }
+.export-result { display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
+.export-result .warn { color: #fbbf24; }

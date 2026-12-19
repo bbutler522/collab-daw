@@ -4,11 +4,11 @@ A desktop digital audio workstation built for real-time collaboration: several
 people arranging, recording and mixing the same song at once, with every
 machine rendering the audio itself.
 
-**Status: milestone 7.** A timeline that imports, records, arranges and plays
+**Status: milestone 8.** A timeline that imports, records, arranges and plays
 audio and MIDI, a mixer with buses, sends, built-in effects and hosted
 CLAP/VST3 plugins, and named versions, all of which several people can edit
 live. People sign in, own their projects and invite others to edit or just
-listen, and can jam together in real time. See [docs/architecture.md](docs/architecture.md),
+listen, and can jam together in real time, and export the song as a mix or stems. See [docs/architecture.md](docs/architecture.md),
 [docs/plugins.md](docs/plugins.md) and [docs/deployment.md](docs/deployment.md).
 Installers for macOS and Windows are built by the Release workflow; see
 [docs/releasing.md](docs/releasing.md).
@@ -149,6 +149,27 @@ Installers for macOS and Windows are built by the Release workflow; see
   (WebRTC, Opus); a TURN relay can be configured for strict networks.
 - Recording works as usual during a jam: your take is your own
   full-quality input, and it reaches everyone through the project.
+
+### Export
+
+- **Export** (next to Save) writes the song to audio files: the **mix**,
+  **stems** (one file per track, each exactly as long as the mix so they line
+  up anywhere), or both. Stems include the track's sends and group buses, and
+  the master's effects unless you untick them.
+- The whole song with its reverb and delay tails (rendering stops once the
+  audio dies away), or a range of bars.
+- WAV (16-bit dithered, 24-bit or 32-bit float) or FLAC (16 or 24-bit), at the
+  device's rate or resampled to 44.1, 48, 88.2 or 96 kHz.
+- Optional peak normalizing of the mix to -1 dBFS (stems get the same gain).
+  Each file's loudness (LUFS, ITU-R BS.1770) and peak are shown afterwards,
+  with a warning if it clipped.
+- Rendering is offline and faster than real time, with fresh copies of every
+  plugin, so playback carries on. Clips still downloading and plugins not
+  installed on this machine are listed as warnings (frozen renders stand in
+  where there are any).
+- **Bounce to track** renders the mix (or the bars) onto a new muted track. In a
+  shared project it uploads like any audio, so everyone gets the same
+  reference mix, including collaborators without your plugins.
 
 ## Layout
 

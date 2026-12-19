@@ -7,6 +7,7 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { JamNative } from "../collab/jam";
+import type { ExportProgress, ExportRequest, ExportResult, RangeRequest } from "../project/export";
 import type { Asset, Note, Peaks, PluginFormat, ProjectJSON } from "../project/types";
 
 export interface TransportState {
@@ -200,6 +201,11 @@ export interface FrozenTrack extends LoadedAudio {
   throughInsert: string | null;
 }
 
+/** A mix bounced into the cache, ready to place on a track. */
+export interface BouncedMix extends LoadedAudio {
+  warnings: string[];
+}
+
 export interface EngineBridge extends JamNative {
   readonly native: boolean;
   audioInfo(): Promise<AudioInfo>;
@@ -259,6 +265,13 @@ export interface EngineBridge extends JamNative {
   savePluginState(slot: string): Promise<SavedState>;
   /** Renders a track through its plugins into a new asset. */
   freezeTrack(project: ProjectJSON, trackId: string): Promise<FrozenTrack>;
+  /** Renders the mix and/or stems to files, offline. */
+  exportAudio(project: ProjectJSON, request: ExportRequest): Promise<ExportResult>;
+  /** Renders the mix over `range` into a new asset. */
+  bounceMix(project: ProjectJSON, range: RangeRequest, name: string): Promise<BouncedMix>;
+  /** Stops the running export or bounce (it rejects with "export cancelled"). */
+  cancelExport(): Promise<void>;
+  onExportProgress(cb: (p: ExportProgress) => void): () => void;
   onPluginEvent(cb: (e: PluginEvent) => void): () => void;
   onPluginSummary(cb: (s: PluginSummary) => void): () => void;
   onPluginList(cb: (l: PluginList) => void): () => void;
@@ -311,6 +324,10 @@ const tauriBridge: EngineBridge = {
   reloadPlugin: (slot) => invoke("plugin_reload", { slot }),
   savePluginState: (slot) => invoke("plugin_save_state", { slot }),
   freezeTrack: (project, trackId) => invoke("freeze_track", { project, trackId }),
+  exportAudio: (project, request) => invoke("export_audio", { project, request }),
+  bounceMix: (project, range, name) => invoke("bounce_mix", { project, range, name }),
+  cancelExport: () => invoke("export_cancel"),
+  onExportProgress: (cb) => subscribe("export-progress", cb),
   onPluginEvent: (cb) => subscribe("plugin", cb),
   onPluginSummary: (cb) => subscribe("plugin-summary", cb),
   onPluginList: (cb) => subscribe("plugin-list", cb),
@@ -383,6 +400,10 @@ function browserBridge(): EngineBridge {
     reloadPlugin: async () => {},
     savePluginState: unavailable,
     freezeTrack: unavailable,
+    exportAudio: unavailable,
+    bounceMix: unavailable,
+    cancelExport: async () => {},
+    onExportProgress: () => () => {},
     onPluginEvent: () => () => {},
     onPluginSummary: () => () => {},
     onPluginList: () => () => {},

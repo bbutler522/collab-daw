@@ -12,6 +12,7 @@ import { useAssetSync } from "./collab/useAssetSync";
 import { usePluginSync } from "./collab/usePluginSync";
 import {
   type AudioInfo,
+  type BouncedMix,
   type InputStatus,
   type LoadedAudio,
   type MidiInput,
@@ -42,6 +43,7 @@ import {
   versionProject,
   versionsJSON,
 } from "./project/doc";
+import type { RangeRequest } from "./project/export";
 import { useProjectDoc } from "./project/useProject";
 import type { Id, Peaks, ProjectJSON, TrackKind, Version } from "./project/types";
 import { assetSeconds } from "./project/types";
@@ -53,6 +55,7 @@ import { PianoRoll } from "./ui/PianoRoll";
 import { type LiveTake, type Selection, Timeline } from "./ui/Timeline";
 import { VersionsPanel } from "./ui/VersionsPanel";
 import type { ArmControl } from "./ui/TrackHeader";
+import { ExportPanel } from "./ui/ExportPanel";
 import { Toolbar } from "./ui/Toolbar";
 import {
   MAX_PX_PER_QUARTER,
@@ -624,6 +627,31 @@ export default function App() {
     [doc, tempo, transport.seconds, snapEnabled, view, flash, rememberAudio, assetSync],
   );
 
+  /** A bounced mix goes on a new muted track, so it doesn't double the mix. */
+  const placeBounce = useCallback(
+    (b: BouncedMix, range: RangeRequest) => {
+      rememberAudio(b);
+      assetSync.markReady(b.asset.sha256);
+      doc.transact(() => {
+        addAsset(doc, b.asset);
+        const trackId = addTrack(doc, { name: stripExt(b.asset.name), mute: true });
+        const startTick = range.startTick;
+        const lengthTicks = Math.round(
+          tempo.secondsToTick(tempo.tickToSeconds(startTick) + assetSeconds(b.asset)) - startTick,
+        );
+        const clipId = addClip(doc, trackId, {
+          startTick,
+          lengthTicks,
+          offsetTicks: 0,
+          gainDb: 0,
+          source: { kind: "audio", assetId: b.asset.sha256 },
+        });
+        setSelection({ trackId, clipId });
+      }, LOCAL_ORIGIN);
+    },
+    [doc, tempo, rememberAudio, assetSync],
+  );
+
   const importViaDialog = useCallback(async () => {
     const picked = await openDialog({
       multiple: true,
@@ -997,6 +1025,16 @@ export default function App() {
         onZoom={setPxPerQuarter}
         following={following}
         onFollow={setFollowing}
+        exporter={
+          <ExportPanel
+            project={project}
+            tempo={tempo}
+            deviceRate={audioInfo?.sampleRate ?? 48000}
+            canExport={engine.native}
+            onBounced={placeBounce}
+            onMessage={flash}
+          />
+        }
         record={
           <RecordPanel
             settings={recordSettings}
