@@ -325,11 +325,29 @@ plugin gets the transport (tempo, bar, beat, playing).
 - **Recording during a jam** is unchanged: each player records their own
   input at full quality and takes reach everyone through the project.
 
+## Export (milestone 8)
+
+- `daw_engine::export` renders offline the way frozen renders do: a fresh
+  `Engine` and a fresh `PluginManager` in offline mode (plugins process every
+  block, however long it takes), never the engine that's playing.
+- A range is ticks; the render seeks to its start and stops at its end, or,
+  for the whole song, keeps going after the last clip until the output has
+  been below -90 dBFS for half a second (at most 15 s).
+- A stem is the project with every other source track removed and every bus
+  kept, so sends and group buses are in it. The mix is always rendered first,
+  and stems are padded to its length.
+- After rendering: resampling with `rubato` (FFT, windowed sinc), peak
+  normalizing, loudness per BS.1770-4 (K-weighting designed per rate, 400 ms
+  blocks, absolute and relative gates), TPDF dither at 16 bits, and WAV or
+  FLAC writing.
+- A bounce is a 24-bit FLAC at the device rate put into the asset cache, so it
+  syncs like a take.
+
 ## Deliberately simple so far
 
 | Area | Now | Later |
 | --- | --- | --- |
-| Resampling | Linear interpolation on import | `rubato` (windowed sinc) |
+| Resampling | Linear interpolation on import (export uses `rubato`) | `rubato` on import too |
 | File loading | Whole file decoded into memory | Disk thread streaming ahead of the playhead |
 | Engine updates | JSON snapshot per edit, local or remote | `yrs` replica following the document |
 | Tempo | One tempo for the song (the engine already handles tempo maps) | Tempo changes in the UI |
@@ -353,4 +371,5 @@ plugin gets the transport (tempo, bar, beat, playing).
 | Linux plugin editors | CLAP only (VST3 needs `IRunLoop`) | VST3 run loop |
 | MIDI | Notes only (no CC, pitch bend or sustain pedal); notes held across the playhead start aren't chased | CC lanes, automation, chase |
 | Versions | Full JSON copy each; restore replaces | Diff preview, compaction |
+| Export | Whole song or bars; renders from the range start (notes held into it and earlier reverb tails aren't heard); stereo only; no MP3 | Loop range, mono/multichannel, MP3/AAC, loudness-target normalizing |
 | Instruments | One built-in synth, or a CLAP/VST3 instrument | Multi-timbral instruments |

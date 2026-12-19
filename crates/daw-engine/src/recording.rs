@@ -229,19 +229,42 @@ pub fn encode_flac(
     if n_ch == 0 {
         return Err(EncodeError::NoSuchChannel(0));
     }
-    let frames = channels.iter().map(Vec::len).min().unwrap_or(0) as u64;
+    let frames = channels.iter().map(Vec::len).min().unwrap_or(0);
+    let mut samples = vec![0i32; frames * n_ch];
+    for (ch, data) in channels.iter().enumerate() {
+        for (i, &v) in data.iter().take(frames).enumerate() {
+            samples[i * n_ch + ch] = (v.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
+        }
+    }
+    encode_flac_samples(samples, n_ch, 24, sample_rate, out_path)
+}
+
+/// Encodes interleaved integer samples of `bits` bits as FLAC. The end is
+/// padded with silence to a whole block, because symphonia rejects the
+/// short last block flacenc writes.
+pub fn encode_flac_samples(
+    mut samples: Vec<i32>,
+    n_ch: usize,
+    bits: u32,
+    sample_rate: u32,
+    out_path: &Path,
+) -> Result<(), EncodeError> {
+    if n_ch == 0 {
+        return Err(EncodeError::NoSuchChannel(0));
+    }
+    let frames = (samples.len() / n_ch) as u64;
     let config = flacenc::config::Encoder::default()
         .into_verified()
         .map_err(|e| EncodeError::Flac(format!("{e:?}")))?;
     let block = config.block_size as u64;
     let padded = frames.max(1).div_ceil(block) * block;
-    let mut samples = vec![0i32; padded as usize * n_ch];
-    for (ch, data) in channels.iter().enumerate() {
-        for (i, &v) in data.iter().take(frames as usize).enumerate() {
-            samples[i * n_ch + ch] = (v.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
-        }
-    }
-    let source = flacenc::source::MemSource::from_samples(&samples, n_ch, 24, sample_rate as usize);
+    samples.resize(padded as usize * n_ch, 0);
+    let source = flacenc::source::MemSource::from_samples(
+        &samples,
+        n_ch,
+        bits as usize,
+        sample_rate as usize,
+    );
     let stream = flacenc::encode_with_fixed_block_size(&config, source, config.block_size)
         .map_err(|e| EncodeError::Flac(e.to_string()))?;
     let mut sink = flacenc::bitsink::ByteSink::new();

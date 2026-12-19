@@ -30,6 +30,8 @@ interface Props {
   collab?: React.ReactNode;
   /** Record button, metronome and input setup. */
   record?: React.ReactNode;
+  /** Export and bounce. */
+  exporter?: React.ReactNode;
 }
 
 /** Peak level as a 0..1 meter fill on a -60..0 dB scale. */
@@ -66,6 +68,7 @@ export function Toolbar(p: Props) {
         <button onClick={p.onSave} title="Save project (Ctrl/Cmd+S)">
           Save{p.dirty ? " •" : ""}
         </button>
+        {p.exporter}
       </div>
       <div className="group">
         <button

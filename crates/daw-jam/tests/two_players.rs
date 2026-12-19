@@ -207,7 +207,17 @@ fn check_heard(ana: &Player, bob: &Player, bob_jam: &JamSession, tolerance_us: i
             at - played
         );
     }
-    let stats = bob_jam.stats().peers[0].clone();
+    // Silence isn't sent and "receiving" means a packet in the last
+    // 0.5 s, so between bursts (1.3 s apart) it is false. Look within
+    // one burst period instead of at whatever moment the sleep ended.
+    let mut stats = bob_jam.stats().peers[0].clone();
+    for _ in 0..BURST_EVERY * 1000 / u64::from(RATE) / 20 {
+        if stats.receiving {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+        stats = bob_jam.stats().peers[0].clone();
+    }
     assert!(stats.receiving);
     assert!(stats.can_play);
     delay

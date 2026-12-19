@@ -22,6 +22,7 @@ pub mod audio;
 pub mod decode;
 pub mod dsp;
 mod engine;
+pub mod export;
 pub mod freeze;
 pub mod input;
 #[cfg(feature = "device")]
