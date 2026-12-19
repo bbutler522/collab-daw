@@ -140,8 +140,19 @@ export function freezeHash(project: ProjectJSON, trackId: Id): string | null {
       if (id === through) break;
     }
   }
+  // Automation of what the render covers (left out when there is none, so
+  // renders from before automation existed stay current).
+  const automation = Object.values(t.automation ?? {})
+    .filter(
+      (p) =>
+        (t.kind === "instrument" && p.lane.startsWith("instrument/")) ||
+        covered.some(([id]) => p.lane.startsWith(`insert/${id}/`)),
+    )
+    .map((p) => [p.lane, p.tick, p.value] as const)
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] - b[1] || a[2] - b[2]));
   return fnv1a64(
     canonical({
+      ...(automation.length ? { automation } : {}),
       tempo: project.tempoMap,
       kind: t.kind,
       clips: t.clips,

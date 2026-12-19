@@ -37,4 +37,8 @@ pub trait Processor: Send {
     /// audio thread when an edited arrangement arrives, so it must not
     /// allocate either.
     fn set_params(&mut self, _params: &daw_model::devices::ParamValues) {}
+
+    /// Sets a hosted plugin's parameter for the next block (automation).
+    /// Audio thread; must not allocate.
+    fn automate(&mut self, _param: u32, _value: f64) {}
 }

@@ -16,6 +16,16 @@ import {
   snap,
   tickToPx,
 } from "./geometry";
+import type { ParamInfo } from "../engine/bridge";
+import {
+  type AutomationOwner,
+  type LaneDef,
+  automationOf,
+  laneDefs,
+  ownerKey,
+  usedLanes,
+} from "../project/automation";
+import { AutomationLane, LANE_HEIGHT } from "./AutomationLane";
 import { type ArmControl, TrackHeader } from "./TrackHeader";
 import { Waveform } from "./Waveform";
 
@@ -61,6 +71,15 @@ interface Props {
   /** Returns playhead seconds, interpolated; read every animation frame. */
   playheadSeconds(): number;
   following: boolean;
+  /** Automation lanes this person shows, by `ownerKey`. */
+  lanesShown: Map<string, string[]>;
+  onLanesShown(owner: AutomationOwner, lanes: string[] | null): void;
+  /** A loaded plugin slot's parameters (for plugin automation lanes). */
+  pluginParams(slot: string): ParamInfo[] | undefined;
+  /** Lanes in Write, as `${ownerKey}|${lane}`. */
+  writeLanes: Set<string>;
+  onWriteLane(owner: AutomationOwner, lane: string, on: boolean): void;
+  readOnly: boolean;
 }
 
 type DragMode = "move" | "trim-start" | "trim-end";
@@ -385,6 +404,66 @@ export function Timeline(props: Props) {
   const gridPx = tickToPx(view, showBeats ? tpq : perBar * barStep);
   const barGridPx = tickToPx(view, perBar * barStep);
 
+  // ---------------------------------------------------------- automation
+
+  function toggleLanes(owner: AutomationOwner) {
+    const key = ownerKey(owner);
+    if (props.lanesShown.has(key)) return props.onLanesShown(owner, null);
+    const used = usedLanes(automationOf(project, owner));
+    props.onLanesShown(owner, used.length ? used : ["volume"]);
+  }
+
+  function renderLanes(owner: AutomationOwner, color: string, prefix = "") {
+    const shown = props.lanesShown.get(ownerKey(owner));
+    if (!shown) return null;
+    const defs: LaneDef[] = laneDefs(project, owner, props.pluginParams).map((d) =>
+      prefix ? { ...d, label: prefix + d.label } : d,
+    );
+    const points = automationOf(project, owner);
+    const lanes = shown.filter((k) => defs.some((d) => d.key === k));
+    const next = defs.find((d) => !lanes.includes(d.key));
+    return (
+      <>
+        {lanes.map((key, i) => (
+          <AutomationLane
+            key={`${ownerKey(owner)}|${key}`}
+            doc={doc}
+            owner={owner}
+            def={defs.find((d) => d.key === key)!}
+            defs={defs.filter((d) => d.key === key || !lanes.includes(d.key))}
+            points={points}
+            color={color}
+            view={view}
+            tempo={tempo}
+            snapEnabled={props.snapEnabled}
+            contentWidth={contentWidth}
+            gridPx={gridPx}
+            barGridPx={barGridPx}
+            writing={props.writeLanes.has(`${ownerKey(owner)}|${key}`)}
+            onWriting={(on) => props.onWriteLane(owner, key, on)}
+            onChangeLane={(lane) => props.onLanesShown(owner, lanes.map((k, j) => (j === i ? lane : k)))}
+            onHide={() => {
+              const rest = lanes.filter((k) => k !== key);
+              props.onLanesShown(owner, rest.length ? rest : null);
+            }}
+            onAddLane={next ? () => props.onLanesShown(owner, [...lanes, next.key]) : undefined}
+            readOnly={props.readOnly}
+          />
+        ))}
+      </>
+    );
+  }
+
+  // Where each track's row starts, for collaborators' pointers.
+  const rowTops = new Map<Id, number>();
+  {
+    let y = 0;
+    for (const [id] of tracks) {
+      rowTops.set(id, y);
+      y += TRACK_HEIGHT + (props.lanesShown.get(id)?.length ?? 0) * LANE_HEIGHT;
+    }
+  }
+
   return (
     <div className="timeline" ref={scrollRef}>
       <div className="timeline-inner" style={{ width: contentWidth + HEADER_WIDTH }}>
@@ -412,70 +491,79 @@ export function Timeline(props: Props) {
           onPointerLeave={() => props.onCursor(null)}
         >
           {tracks.map(([trackId, track]) => (
-            <div className="track-row" key={trackId} style={{ height: TRACK_HEIGHT }}>
-              <TrackHeader
-                doc={doc}
-                trackId={trackId}
-                track={track}
-                arm={track.kind === "bus" ? undefined : props.armFor?.(trackId)}
-                armedBy={props.armedBy?.get(trackId)}
-                focused={props.focusedTrack === trackId}
-                onFocus={() => props.onFocusTrack(trackId)}
-              />
-              <div
-                className={`lane${track.kind === "bus" ? " bus" : ""}${drag && drag.targetTrack === trackId && drag.mode === "move" ? " drop-target" : ""}`}
-                data-lane-track={track.kind === "bus" ? undefined : trackId}
-                style={{
-                  width: contentWidth,
-                  backgroundSize: `${gridPx}px 100%, ${barGridPx}px 100%`,
-                }}
-                onPointerDown={(e) => {
-                  props.onSelect(null);
-                  props.onFocusTrack(trackId);
-                  seekFromEvent(e, e.currentTarget);
-                }}
-                onDoubleClick={(e) => {
-                  if (track.kind !== "instrument") return;
-                  // A one-bar MIDI clip where the bar starts.
-                  const x = e.clientX - e.currentTarget.getBoundingClientRect().left;
-                  const bar = tempo.ticksPerBar();
-                  const start = Math.max(0, Math.floor(pxToTick(view, x) / bar) * bar);
-                  const clipId = addMidiClip(doc, trackId, start, bar);
-                  props.onSelect({ trackId, clipId });
-                  props.onOpenClip({ trackId, clipId });
-                }}
-              >
-                {track.kind === "bus" && (
-                  <div className="bus-hint">
-                    Bus · {busInputs(trackId)} · open the mixer to add effects
-                  </div>
-                )}
-                {track.kind === "instrument" && Object.keys(track.clips).length === 0 && (
-                  <div className="bus-hint">Double-click to add a MIDI clip, or arm and record</div>
-                )}
-                {Object.entries(track.clips)
-                  .filter(([id]) => !(drag?.clipId === id && drag.targetTrack !== trackId))
-                  .map(([clipId, clip]) => renderClip(trackId, track, clipId, clip))}
-                {drag && drag.targetTrack === trackId && drag.trackId !== trackId
-                  ? renderClip(trackId, track, drag.clipId, drag.orig)
-                  : null}
-                {props.liveTakes
-                  ?.filter((t) => t.trackId === trackId)
-                  .map((t, i) => (
-                    <div
-                      key={`live${i}`}
-                      className="live-take"
-                      style={{
-                        left: tickToPx(view, t.startTick),
-                        width: Math.max(2, tickToPx(view, t.endTick - t.startTick)),
-                      }}
-                    >
-                      <span>● {t.label}</span>
+            <div className="track-group" key={trackId}>
+              <div className="track-row" style={{ height: TRACK_HEIGHT }}>
+                <TrackHeader
+                  doc={doc}
+                  trackId={trackId}
+                  track={track}
+                  arm={track.kind === "bus" ? undefined : props.armFor?.(trackId)}
+                  armedBy={props.armedBy?.get(trackId)}
+                  focused={props.focusedTrack === trackId}
+                  onFocus={() => props.onFocusTrack(trackId)}
+                  automation={{
+                    lanes: usedLanes(track.automation ?? {}).length,
+                    open: props.lanesShown.has(trackId),
+                    onToggle: () => toggleLanes(trackId),
+                  }}
+                />
+                <div
+                  className={`lane${track.kind === "bus" ? " bus" : ""}${drag && drag.targetTrack === trackId && drag.mode === "move" ? " drop-target" : ""}`}
+                  data-lane-track={track.kind === "bus" ? undefined : trackId}
+                  style={{
+                    width: contentWidth,
+                    backgroundSize: `${gridPx}px 100%, ${barGridPx}px 100%`,
+                  }}
+                  onPointerDown={(e) => {
+                    props.onSelect(null);
+                    props.onFocusTrack(trackId);
+                    seekFromEvent(e, e.currentTarget);
+                  }}
+                  onDoubleClick={(e) => {
+                    if (track.kind !== "instrument") return;
+                    // A one-bar MIDI clip where the bar starts.
+                    const x = e.clientX - e.currentTarget.getBoundingClientRect().left;
+                    const bar = tempo.ticksPerBar();
+                    const start = Math.max(0, Math.floor(pxToTick(view, x) / bar) * bar);
+                    const clipId = addMidiClip(doc, trackId, start, bar);
+                    props.onSelect({ trackId, clipId });
+                    props.onOpenClip({ trackId, clipId });
+                  }}
+                >
+                  {track.kind === "bus" && (
+                    <div className="bus-hint">
+                      Bus · {busInputs(trackId)} · open the mixer to add effects
                     </div>
-                  ))}
+                  )}
+                  {track.kind === "instrument" && Object.keys(track.clips).length === 0 && (
+                    <div className="bus-hint">Double-click to add a MIDI clip, or arm and record</div>
+                  )}
+                  {Object.entries(track.clips)
+                    .filter(([id]) => !(drag?.clipId === id && drag.targetTrack !== trackId))
+                    .map(([clipId, clip]) => renderClip(trackId, track, clipId, clip))}
+                  {drag && drag.targetTrack === trackId && drag.trackId !== trackId
+                    ? renderClip(trackId, track, drag.clipId, drag.orig)
+                    : null}
+                  {props.liveTakes
+                    ?.filter((t) => t.trackId === trackId)
+                    .map((t, i) => (
+                      <div
+                        key={`live${i}`}
+                        className="live-take"
+                        style={{
+                          left: tickToPx(view, t.startTick),
+                          width: Math.max(2, tickToPx(view, t.endTick - t.startTick)),
+                        }}
+                      >
+                        <span>● {t.label}</span>
+                      </div>
+                    ))}
+                </div>
               </div>
+              {renderLanes(trackId, track.color)}
             </div>
           ))}
+          {renderLanes(null, "#94a3b8", "Master · ")}
 
           <div className="track-row add-row">
             <div className="track-header add-track">
@@ -488,6 +576,14 @@ export function Timeline(props: Props) {
               </button>
               <button onClick={() => props.onAddTrack("bus")} title="Add a bus for groups and shared effects">
                 + Bus
+              </button>
+              <button
+                className={`toggle auto wide${props.lanesShown.has("master") ? " on" : ""}${usedLanes(project.master.automation ?? {}).length ? " has" : ""}`}
+                onClick={() => toggleLanes(null)}
+                title="Automation lanes for the master"
+                aria-pressed={props.lanesShown.has("master")}
+              >
+                A master
               </button>
             </div>
             <div className="lane empty" style={{ width: contentWidth }}>
@@ -520,10 +616,10 @@ export function Timeline(props: Props) {
 
           {props.peers.map((p) => {
             if (!p.cursor?.trackId) return null;
-            const row = tracks.findIndex(([id]) => id === p.cursor!.trackId);
-            if (row < 0) return null;
+            const top = rowTops.get(p.cursor.trackId);
+            if (top === undefined) return null;
             const x = HEADER_WIDTH + tickToPx(view, p.cursor.tick);
-            const y = row * TRACK_HEIGHT + TRACK_HEIGHT / 2;
+            const y = top + TRACK_HEIGHT / 2;
             return (
               <div
                 key={p.clientId}

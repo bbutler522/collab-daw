@@ -156,10 +156,12 @@ struct cdaw_vst3_param_t {
 };
 struct cdaw_vst3_event_t {
     int32_t offset;
-    int32_t kind; // 0 note on, 1 note off, 2 all notes off
+    int32_t kind; // 0 note on, 1 note off, 2 all notes off, 3 parameter value
     int32_t channel;
     int32_t key;
     float velocity;
+    uint32_t param;
+    double value; // normalized
 };
 struct cdaw_vst3_transport_t {
     int playing;
@@ -608,6 +610,13 @@ void cdaw_vst3_process(cdaw_vst3* h, const float* in_l, const float* in_r, float
             ev.noteOff.velocity = 0;
             ev.noteOff.noteId = -1;
             h->events.addEvent(ev);
+        } else if (e.kind == 3) {
+            // Automation: a point in this block's parameter changes.
+            int32 queue_index = 0;
+            if (IParamValueQueue* q = h->in_changes.addParameterData(ParamID(e.param), queue_index)) {
+                int32 point_index = 0;
+                q->addPoint(ev.sampleOffset, e.value, point_index);
+            }
         } else {
             // VST3 has no "all notes off" event: release every key.
             for (int16 key = 0; key < 128; ++key) {

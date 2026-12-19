@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import type * as Y from "yjs";
 import { removeTrack, updateTrack } from "../project/doc";
 import type { Id, Track } from "../project/types";
+import { useAutomation } from "./automationContext";
 import { channelChoices } from "./RecordPanel";
 
 /** This person's arm state for the track, and how to change it. */
@@ -26,6 +27,8 @@ interface Props {
   arm?: ArmControl;
   /** Other people who armed this track, and whether they're recording. */
   armedBy?: { name: string; color: string; active: boolean }[];
+  /** Lanes with automation, and whether this person shows them. */
+  automation?: { lanes: number; open: boolean; onToggle(): void };
 }
 
 export const KIND_BADGES = { audio: "♪", instrument: "🎹", bus: "⇶" } as const;
@@ -35,7 +38,12 @@ export const formatDb = (db: number) => (db <= -60 ? "-∞" : `${db > 0 ? "+" : 
 export const formatPan = (pan: number) =>
   Math.abs(pan) < 0.005 ? "C" : `${Math.round(Math.abs(pan) * 100)}${pan < 0 ? "L" : "R"}`;
 
-export function TrackHeader({ doc, trackId, track, arm, armedBy = [], focused, onFocus }: Props) {
+export function TrackHeader({ doc, trackId, track, arm, armedBy = [], focused, onFocus, automation }: Props) {
+  const auto = useAutomation();
+  const volume = auto.value(trackId, "volume", track.volumeDb);
+  const pan = auto.value(trackId, "pan", track.pan);
+  const setVolume = (v: number) => auto.write(trackId, "volume", v) || updateTrack(doc, trackId, { volumeDb: v });
+  const setPan = (v: number) => auto.write(trackId, "pan", v) || updateTrack(doc, trackId, { pan: v });
   const [name, setName] = useState(track.name);
   useEffect(() => setName(track.name), [track.name]);
   const commitName = () => {
@@ -79,6 +87,16 @@ export function TrackHeader({ doc, trackId, track, arm, armedBy = [], focused, o
               aria-pressed={!!arm.channels}
             >
               R
+            </button>
+          )}
+          {automation && (
+            <button
+              className={`toggle auto${automation.open ? " on" : ""}${automation.lanes > 0 ? " has" : ""}`}
+              onClick={automation.onToggle}
+              title={`Automation lanes${automation.lanes > 0 ? ` (${automation.lanes} in use)` : ""}`}
+              aria-pressed={automation.open}
+            >
+              A
             </button>
           )}
           <button
@@ -140,31 +158,37 @@ export function TrackHeader({ doc, trackId, track, arm, armedBy = [], focused, o
             ))}
           </div>
         )}
-        <label className="slider-row" title="Volume (double-click to reset)">
+        <label
+          className={`slider-row${auto.automated(trackId, "volume") ? " automated" : ""}`}
+          title={auto.automated(trackId, "volume") ? "Volume follows its automation lane" : "Volume (double-click to reset)"}
+        >
           <span>Vol</span>
           <input
             type="range"
             min={-60}
             max={6}
             step={0.5}
-            value={track.volumeDb}
-            onChange={(e) => updateTrack(doc, trackId, { volumeDb: Number(e.target.value) })}
-            onDoubleClick={() => updateTrack(doc, trackId, { volumeDb: 0 })}
+            value={volume}
+            onChange={(e) => setVolume(Number(e.target.value))}
+            onDoubleClick={() => setVolume(0)}
           />
-          <output>{formatDb(track.volumeDb)}</output>
+          <output>{formatDb(volume)}</output>
         </label>
-        <label className="slider-row" title="Pan (double-click to centre)">
+        <label
+          className={`slider-row${auto.automated(trackId, "pan") ? " automated" : ""}`}
+          title={auto.automated(trackId, "pan") ? "Pan follows its automation lane" : "Pan (double-click to centre)"}
+        >
           <span>Pan</span>
           <input
             type="range"
             min={-1}
             max={1}
             step={0.01}
-            value={track.pan}
-            onChange={(e) => updateTrack(doc, trackId, { pan: Number(e.target.value) })}
-            onDoubleClick={() => updateTrack(doc, trackId, { pan: 0 })}
+            value={pan}
+            onChange={(e) => setPan(Number(e.target.value))}
+            onDoubleClick={() => setPan(0)}
           />
-          <output>{formatPan(track.pan)}</output>
+          <output>{formatPan(pan)}</output>
         </label>
       </div>
     </div>

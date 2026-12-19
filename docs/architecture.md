@@ -343,6 +343,29 @@ plugin gets the transport (tempo, bar, beat, playing).
 - A bounce is a 24-bit FLAC at the device rate put into the asset cache, so it
   syncs like a take.
 
+## Automation (milestone 9)
+
+- Points are stored flat per owner: each track's `automation` Y.Map and the
+  top-level `masterAutomation` map hold `pointId -> {lane, tick, value}`.
+  Flat points merge cleanly when two people draw in the same lane at once.
+  Lane keys: `volume` (dB), `pan` (-1..1), `send/<sendId>`,
+  `insert/<insertId>/<param>`, `instrument/<param>` (plugins: the plugin's
+  parameter id). Deleting a send or insert deletes its lanes. Schema 5.
+- Values are interpolated linearly and held at both ends; a volume lane at
+  -60 dB or below is silence. Points with the same tick form a step.
+- The engine compiles lanes to frames with the tempo map. Gains (track
+  volume and pan, sends, master) are ramped per sample; built-in effect and
+  synth parameters are set once per block; plugin parameters go over shared
+  memory as timestamped `ParamValue` events (layout version 2), which the
+  host turns into CLAP param events or VST3 `IParameterChanges` points.
+- Writing happens in the UI: while playing with W on, each control change
+  erases the lane between the previous write and now and adds one point
+  (at most one per 1/16 beat). It is ordinary document editing, so it syncs
+  and undoes like anything else.
+- Freezing keeps the track's insert and instrument lanes (the render must
+  include them) and drops gain lanes, which still apply live. The freeze hash
+  includes those lanes.
+
 ## Deliberately simple so far
 
 | Area | Now | Later |
@@ -369,7 +392,8 @@ plugin gets the transport (tempo, bar, beat, playing).
 | Plugin I/O | Stereo in, stereo out; no sidechain | Sidechain and multi-out instruments |
 | Frozen renders | Whole track from the start, re-rendered after each change; buses can't freeze; machines with the plugins download them too | Partial re-renders, frozen buses, fetch only when needed |
 | Linux plugin editors | CLAP only (VST3 needs `IRunLoop`) | VST3 run loop |
-| MIDI | Notes only (no CC, pitch bend or sustain pedal); notes held across the playhead start aren't chased | CC lanes, automation, chase |
+| MIDI | Notes only (no CC, pitch bend or sustain pedal); notes held across the playhead start aren't chased | CC lanes, chase |
+| Automation | Linear segments; plugin params per block; plugin editor gestures don't write; no touch/latch modes | Curves, sample-accurate plugin params, touch and latch |
 | Versions | Full JSON copy each; restore replaces | Diff preview, compaction |
 | Export | Whole song or bars; renders from the range start (notes held into it and earlier reverb tails aren't heard); stereo only; no MP3 | Loop range, mono/multichannel, MP3/AAC, loudness-target normalizing |
 | Instruments | One built-in synth, or a CLAP/VST3 instrument | Multi-timbral instruments |

@@ -4,11 +4,12 @@ A desktop digital audio workstation built for real-time collaboration: several
 people arranging, recording and mixing the same song at once, with every
 machine rendering the audio itself.
 
-**Status: milestone 8.** A timeline that imports, records, arranges and plays
+**Status: milestone 9.** A timeline that imports, records, arranges and plays
 audio and MIDI, a mixer with buses, sends, built-in effects and hosted
 CLAP/VST3 plugins, and named versions, all of which several people can edit
 live. People sign in, own their projects and invite others to edit or just
-listen, and can jam together in real time, and export the song as a mix or stems. See [docs/architecture.md](docs/architecture.md),
+listen, and can jam together in real time, export the song as a mix or stems, and automate
+volume, pan, sends and any effect, synth or plugin parameter. See [docs/architecture.md](docs/architecture.md),
 [docs/plugins.md](docs/plugins.md) and [docs/deployment.md](docs/deployment.md).
 Installers for macOS and Windows are built by the Release workflow; see
 [docs/releasing.md](docs/releasing.md).
@@ -170,6 +171,25 @@ Installers for macOS and Windows are built by the Release workflow; see
 - **Bounce to track** renders the mix (or the bars) onto a new muted track. In a
   shared project it uploads like any audio, so everyone gets the same
   reference mix, including collaborators without your plugins.
+
+### Automation
+
+- **A** on a track header (or **A master** under the tracks) opens automation
+  lanes under it. Pick what a lane controls: volume, pan, a send level, or any
+  parameter of an insert effect, the built-in synth, or a CLAP/VST3 plugin.
+  **+** adds another lane.
+- Click a lane to add a point and drag to place it, drag points to move them,
+  double-click to delete. Values between points are interpolated linearly and
+  held before the first and after the last point. **Clear** empties a lane.
+- **W** (write) records while playing: move the matching fader, knob or slider
+  in the track header, mixer or device editor and its movements replace
+  what was in the lane. Without W, an automated control shows the lane's value
+  (purple) and moving it does nothing while there are points.
+- Volume, pan, send and master levels follow the lanes sample by sample;
+  effect and synth parameters update every audio block, plugins
+  get timestamped parameter changes. Automation is part of the project, so
+  everyone hears and edits the same moves, and exports and frozen tracks
+  include it.
 
 ## Layout
 

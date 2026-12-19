@@ -12,6 +12,7 @@ use crate::arrangement::Arrangement;
 use crate::engine::Engine;
 use crate::plugins::{PluginManager, StateResolver};
 use crate::AudioData;
+use daw_model::automation::LaneTarget;
 use daw_model::{instrument_slot, Id, Project, PLUGIN_KIND};
 use daw_plugin_ipc::PluginInfo;
 use std::collections::HashMap;
@@ -55,6 +56,13 @@ pub fn freeze_project(project: &Project, track_id: &str, through: Option<&str>) 
     track.output = None;
     track.sends.clear();
     track.freeze = None;
+    // The fader, pan and sends stay live, and so does their automation.
+    track.automation.retain(|_, p| {
+        matches!(
+            LaneTarget::parse(&p.lane),
+            Some(LaneTarget::Insert { .. } | LaneTarget::Instrument(_))
+        )
+    });
     let order: Vec<Id> = track
         .ordered_inserts()
         .into_iter()
@@ -74,6 +82,7 @@ pub fn freeze_project(project: &Project, track_id: &str, through: Option<&str>) 
     p.tracks = [(track_id.to_string(), track)].into_iter().collect();
     p.master.volume_db = 0.0;
     p.master.inserts.clear();
+    p.master.automation.clear();
     Some(p)
 }
 

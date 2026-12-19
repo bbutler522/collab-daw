@@ -10,8 +10,9 @@ export const TICKS_PER_QUARTER = 960;
  * 4: third-party plugins (inserts and instruments of kind "plugin", with
  *    a `plugin` reference and a `stateKey`) and frozen renders
  *    (`Track.freeze`). Also optional fields only.
+ * 5: automation (`Track.automation`, `Master.automation`). Optional.
  */
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 export type Id = string;
 
@@ -128,9 +129,22 @@ export interface Freeze {
   hash: string;
 }
 
+/**
+ * One automation point. Points are keyed by their own id and name their
+ * lane, so two people drawing in a new lane at once never collide. Lane
+ * keys: `volume`, `pan`, `send/<sendId>`, `insert/<insertId>/<paramId>`,
+ * `instrument/<paramId>`. See crates/daw-model/src/automation.rs.
+ */
+export interface AutomationPoint {
+  lane: string;
+  tick: number;
+  value: number;
+}
+
 export interface Master {
   volumeDb: number;
   inserts: Record<Id, Insert>;
+  automation?: Record<Id, AutomationPoint>;
 }
 
 export interface Track {
@@ -150,6 +164,7 @@ export interface Track {
   inserts?: Record<Id, Insert>;
   instrument?: Instrument;
   freeze?: Freeze | null;
+  automation?: Record<Id, AutomationPoint>;
 }
 
 export interface Asset {

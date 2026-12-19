@@ -1,11 +1,13 @@
 //! The audio-thread half of the engine.
 
 use crate::arrangement::{
-    for_each_beat, transport_at, Arrangement, ClickSegment, RtClip, RtInsert, RtKind, RtTrack,
+    automated_gain, for_each_beat, transport_at, Arrangement, ClickSegment, ParamRef, RtClip,
+    RtInsert, RtKind, RtParamAuto, RtTrack,
 };
 use crate::input::InputShared;
 use crate::jam_io::{DeviceClock, FrameRing, JamFlags, PlayoutRing, ScheduledStart};
 use crate::processor::AudioBlock;
+use daw_model::devices::ParamValues;
 use daw_plugin_ipc::{ShmEvent, Transport};
 use rtrb::{Consumer, Producer};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -604,6 +606,7 @@ impl Renderer {
             buses,
             master_inserts,
             master_gain,
+            master_auto,
             meters,
             tempo,
             ..
@@ -645,6 +648,13 @@ impl Renderer {
             }
 
             if let Some(synth) = track.synth.as_mut() {
+                if automate_params(
+                    &track.instrument_autos,
+                    &mut track.synth_params,
+                    block_start,
+                ) {
+                    synth.set_params(&track.synth_params);
+                }
                 let mut next = track.notes.partition_point(|n| n.start < block_start);
                 let notes_here =
                     playing && track.notes.get(next).is_some_and(|n| n.start < block_end);
@@ -683,21 +693,38 @@ impl Renderer {
             if !active && track.inserts.is_empty() {
                 continue;
             }
+            automate_inserts(&mut track.inserts, block_start);
             run_inserts(&mut track.inserts, left, right, sample_rate, &transport);
 
             for send in track.sends.iter().filter(|s| s.pre_fader) {
                 let [bl, br] = &mut buses[send.bus];
-                for i in 0..frames {
-                    bl[i] += left[i] * send.gain;
-                    br[i] += right[i] * send.gain;
-                }
+                mix_ramped(
+                    left,
+                    right,
+                    bl,
+                    br,
+                    send.gain_at(block_start),
+                    send.gain_at(block_end),
+                );
             }
 
             let mut peak = 0.0f32;
-            for i in 0..frames {
-                left[i] *= track.gain_l;
-                right[i] *= track.gain_r;
-                peak = peak.max(left[i].abs()).max(right[i].abs());
+            if track.gain_automated() {
+                let (l0, r0) = track.gains_at(block_start);
+                let (l1, r1) = track.gains_at(block_end);
+                let step = 1.0 / frames as f32;
+                for i in 0..frames {
+                    let t = i as f32 * step;
+                    left[i] *= l0 + (l1 - l0) * t;
+                    right[i] *= r0 + (r1 - r0) * t;
+                    peak = peak.max(left[i].abs()).max(right[i].abs());
+                }
+            } else {
+                for i in 0..frames {
+                    left[i] *= track.gain_l;
+                    right[i] *= track.gain_r;
+                    peak = peak.max(left[i].abs()).max(right[i].abs());
+                }
             }
             meters.report(track.meter, peak);
             if jam && track.live {
@@ -708,10 +735,14 @@ impl Renderer {
 
             for send in track.sends.iter().filter(|s| !s.pre_fader) {
                 let [bl, br] = &mut buses[send.bus];
-                for i in 0..frames {
-                    bl[i] += left[i] * send.gain;
-                    br[i] += right[i] * send.gain;
-                }
+                mix_ramped(
+                    left,
+                    right,
+                    bl,
+                    br,
+                    send.gain_at(block_start),
+                    send.gain_at(block_end),
+                );
             }
 
             let (dl, dr): (&mut [f32], &mut [f32]) = match track.output {
@@ -727,11 +758,21 @@ impl Renderer {
             }
         }
 
+        automate_inserts(master_inserts, block_start);
         run_inserts(master_inserts, master_l, master_r, sample_rate, &transport);
+        let (g0, g1) = match master_auto {
+            Some(lane) => (
+                automated_gain(lane.value_at(block_start)),
+                automated_gain(lane.value_at(block_end)),
+            ),
+            None => (*master_gain, *master_gain),
+        };
+        let step = 1.0 / frames as f32;
         let mut peak = 0.0f32;
         for i in 0..frames {
-            let l = master_l[i] * *master_gain;
-            let r = master_r[i] * *master_gain;
+            let g = g0 + (g1 - g0) * (i as f32 * step);
+            let l = master_l[i] * g;
+            let r = master_r[i] * g;
             peak = peak.max(l.abs()).max(r.abs());
             let frame = &mut out[i * channels..(i + 1) * channels];
             if channels == 1 {
@@ -742,6 +783,61 @@ impl Renderer {
             }
         }
         meters.report(meters.ids.len() - 1, peak);
+    }
+}
+
+/// Adds `left`/`right` into a bus, with the gain moving from `g0` to `g1`
+/// across the block.
+#[inline]
+fn mix_ramped(left: &[f32], right: &[f32], bl: &mut [f32], br: &mut [f32], g0: f32, g1: f32) {
+    let frames = left.len();
+    if g0 == g1 {
+        for i in 0..frames {
+            bl[i] += left[i] * g0;
+            br[i] += right[i] * g0;
+        }
+    } else {
+        let step = (g1 - g0) / frames as f32;
+        for i in 0..frames {
+            let g = g0 + step * i as f32;
+            bl[i] += left[i] * g;
+            br[i] += right[i] * g;
+        }
+    }
+}
+
+/// Moves built-in parameters to their automation's value at `frame`;
+/// true if any changed. Plugin parameters are left to the caller.
+#[inline]
+fn automate_params(autos: &[RtParamAuto], params: &mut ParamValues, frame: u64) -> bool {
+    let mut changed = false;
+    for a in autos {
+        if let ParamRef::Builtin(i) = a.param {
+            let v = a.lane.value_at(frame);
+            if i < params.len() && params[i] != v {
+                params[i] = v;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Applies automation to an insert chain at the start of a block: built-in
+/// effects get new parameters, plugins a parameter event.
+fn automate_inserts(inserts: &mut [RtInsert], frame: u64) {
+    for ins in inserts.iter_mut().filter(|i| !i.autos.is_empty()) {
+        let Some(fx) = ins.fx.as_mut() else {
+            continue;
+        };
+        if automate_params(&ins.autos, &mut ins.params, frame) {
+            fx.set_params(&ins.params);
+        }
+        for a in &ins.autos {
+            if let ParamRef::Plugin(id) = a.param {
+                fx.automate(id, f64::from(a.lane.value_at(frame)));
+            }
+        }
     }
 }
 
@@ -783,6 +879,12 @@ fn render_plugin_instrument(
     for e in track.pending.drain(..) {
         if track.events.len() < cap {
             track.events.push(e);
+        }
+    }
+    for a in &track.instrument_autos {
+        if let (ParamRef::Plugin(id), true) = (a.param, track.events.len() < cap) {
+            let v = f64::from(a.lane.value_at(block_start));
+            track.events.push(ShmEvent::param(0, id, v));
         }
     }
     if playing {
