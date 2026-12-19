@@ -10,12 +10,14 @@ use crate::plugins::{PluginFx, PluginLookup};
 use crate::processor::Processor;
 use crate::renderer::MAX_BLOCK;
 use crate::AudioData;
+use daw_model::automation::{self, LaneTarget, AUTOMATION_FLOOR_DB};
 use daw_model::devices::{devices, ParamValues, MAX_PARAMS};
 use daw_model::{
-    db_to_gain, instrument_slot, ordered_inserts, ClipSource, Id, Insert, Project, Track,
-    TrackKind, PLUGIN_KIND,
+    db_to_gain, instrument_slot, ordered_inserts, AutomationPoint, ClipSource, Id, Insert, Project,
+    Track, TrackKind, PLUGIN_KIND,
 };
 use daw_plugin_ipc::{RtPlugin, ShmEvent, Transport, MAX_EVENTS};
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -49,6 +51,66 @@ pub struct RtNote {
     pub velocity: u8,
 }
 
+/// An automation lane in transport frames, sorted by frame.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RtLane {
+    pub points: Vec<(u64, f32)>,
+}
+
+impl RtLane {
+    fn from_ticks(points: &[(i64, f64)], to_frame: impl Fn(i64) -> f64) -> Option<Self> {
+        (!points.is_empty()).then(|| Self {
+            points: points
+                .iter()
+                .map(|&(t, v)| (to_frame(t).max(0.0) as u64, v as f32))
+                .collect(),
+        })
+    }
+
+    /// Straight lines between points; holds before the first and after
+    /// the last. No allocation, so the audio thread can call it.
+    pub fn value_at(&self, frame: u64) -> f32 {
+        let p = &self.points;
+        let Some(first) = p.first() else {
+            return 0.0;
+        };
+        if frame <= first.0 {
+            return first.1;
+        }
+        let i = p.partition_point(|q| q.0 <= frame);
+        let (f0, v0) = p[i - 1];
+        match p.get(i) {
+            None => v0,
+            Some(&(f1, v1)) if f1 > f0 => v0 + (v1 - v0) * ((frame - f0) as f32 / (f1 - f0) as f32),
+            Some(&(_, v1)) => v1,
+        }
+    }
+}
+
+/// Which parameter an automation lane drives.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ParamRef {
+    /// A built-in device's parameter, by its index in the spec.
+    Builtin(usize),
+    /// A hosted plugin's parameter id.
+    Plugin(u32),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RtParamAuto {
+    pub param: ParamRef,
+    pub lane: RtLane,
+}
+
+/// Volume in dB as a gain, where the bottom of an automation lane is silence.
+pub fn automated_gain(db: f32) -> f32 {
+    if db <= AUTOMATION_FLOOR_DB {
+        0.0
+    } else {
+        db_to_gain(db)
+    }
+}
+
 /// An insert effect slot. `fx` is `None` for kinds this version can't run,
 /// which pass audio through.
 pub struct RtInsert {
@@ -57,14 +119,27 @@ pub struct RtInsert {
     pub bypass: bool,
     pub params: ParamValues,
     pub fx: Option<Box<dyn Processor>>,
+    /// Parameters following automation lanes.
+    pub autos: Vec<RtParamAuto>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RtSend {
     /// Bus slot it feeds.
     pub bus: usize,
     pub gain: f32,
     pub pre_fader: bool,
+    /// Level automation, in dB.
+    pub level: Option<RtLane>,
+}
+
+impl RtSend {
+    pub fn gain_at(&self, frame: u64) -> f32 {
+        match &self.level {
+            Some(l) => automated_gain(l.value_at(frame)),
+            None => self.gain,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +162,13 @@ pub struct RtTrack {
     pub inserts: Vec<RtInsert>,
     pub gain_l: f32,
     pub gain_r: f32,
+    /// The fader and pan, for when only one of them is automated.
+    pub volume_db: f32,
+    pub pan: f32,
+    pub volume_auto: Option<RtLane>,
+    pub pan_auto: Option<RtLane>,
+    /// The synth's or instrument plugin's automated parameters.
+    pub instrument_autos: Vec<RtParamAuto>,
     /// Bus slot this track feeds; `None` is the master.
     pub output: Option<usize>,
     pub sends: Vec<RtSend>,
@@ -113,6 +195,25 @@ pub struct RtTrack {
 pub const PENDING_EVENTS: usize = 256;
 
 impl RtTrack {
+    /// Whether the fader or pan follows automation.
+    pub fn gain_automated(&self) -> bool {
+        self.volume_auto.is_some() || self.pan_auto.is_some()
+    }
+
+    /// Left and right gain (fader and pan) at a frame.
+    pub fn gains_at(&self, frame: u64) -> (f32, f32) {
+        let volume = match &self.volume_auto {
+            Some(l) => automated_gain(l.value_at(frame)),
+            None => db_to_gain(self.volume_db),
+        };
+        let pan = match &self.pan_auto {
+            Some(l) => l.value_at(frame),
+            None => self.pan,
+        };
+        let (pl, pr) = pan_gains(pan);
+        (volume * pl, volume * pr)
+    }
+
     /// Queues a note for the instrument plugin at the next block. If the
     /// queue is full, the oldest notes are replaced by "all notes off".
     pub fn queue_event(&mut self, e: ShmEvent) {
@@ -220,6 +321,8 @@ pub struct Arrangement {
     pub buses: Vec<[Vec<f32>; 2]>,
     pub master_inserts: Vec<RtInsert>,
     pub master_gain: f32,
+    /// Master volume automation, in dB.
+    pub master_auto: Option<RtLane>,
     pub meters: Arc<Meters>,
     pub end_frame: u64,
     /// Beat grid for the metronome.
@@ -334,6 +437,7 @@ impl Default for Arrangement {
             buses: Vec::new(),
             master_inserts: Vec::new(),
             master_gain: 1.0,
+            master_auto: None,
             meters: Arc::new(Meters::new(vec![MASTER_METER.into()])),
             end_frame: 0,
             clicks: Vec::new(),
@@ -386,11 +490,90 @@ pub fn pan_gains(pan: f32) -> (f32, f32) {
     ((1.0 - pan).min(1.0), (1.0 + pan).min(1.0))
 }
 
+/// Automation of one device's parameters, from its lanes (`param id -> points`).
+fn param_autos(
+    kind: &str,
+    instrument: bool,
+    lanes: &[(&str, &[(i64, f64)])],
+    to_frame: &dyn Fn(i64) -> f64,
+) -> Vec<RtParamAuto> {
+    let spec = if instrument {
+        devices().instruments.get(kind)
+    } else {
+        devices().effects.get(kind)
+    };
+    lanes
+        .iter()
+        .filter_map(|&(param, points)| {
+            let (param, clamp) = if kind == PLUGIN_KIND {
+                (ParamRef::Plugin(param.parse().ok()?), None)
+            } else {
+                let spec = spec?;
+                let i = spec.params.iter().position(|p| p.id == param)?;
+                let p = &spec.params[i];
+                (ParamRef::Builtin(i), Some((p.min, p.max)))
+            };
+            let points: Vec<(i64, f64)> = points
+                .iter()
+                .map(|&(t, v)| (t, clamp.map_or(v, |(lo, hi)| v.clamp(lo, hi))))
+                .collect();
+            Some(RtParamAuto {
+                param,
+                lane: RtLane::from_ticks(&points, to_frame)?,
+            })
+        })
+        .collect()
+}
+
+/// A track's or the master's automation, grouped by lane.
+struct Lanes<'a> {
+    by_key: BTreeMap<&'a str, Vec<(i64, f64)>>,
+}
+
+impl<'a> Lanes<'a> {
+    fn new(points: &'a BTreeMap<Id, AutomationPoint>) -> Self {
+        Self {
+            by_key: automation::lanes(points),
+        }
+    }
+
+    fn get(&self, target: &LaneTarget<'_>) -> Option<&[(i64, f64)]> {
+        self.by_key
+            .iter()
+            .find(|(k, _)| LaneTarget::parse(k).as_ref() == Some(target))
+            .map(|(_, v)| v.as_slice())
+    }
+
+    fn insert_params(&self, insert: &str) -> Vec<(&str, &[(i64, f64)])> {
+        self.by_key
+            .iter()
+            .filter_map(|(k, v)| match LaneTarget::parse(k)? {
+                LaneTarget::Insert { insert: i, param } if i == insert => {
+                    Some((param, v.as_slice()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn instrument_params(&self) -> Vec<(&str, &[(i64, f64)])> {
+        self.by_key
+            .iter()
+            .filter_map(|(k, v)| match LaneTarget::parse(k)? {
+                LaneTarget::Instrument(param) => Some((param, v.as_slice())),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
 fn compile_inserts(
     inserts: &std::collections::BTreeMap<String, Insert>,
     sample_rate: u32,
     plugins: &dyn PluginLookup,
     skip_through: Option<&str>,
+    lanes: &Lanes<'_>,
+    to_frame: &dyn Fn(i64) -> f64,
 ) -> Vec<RtInsert> {
     let specs = &devices().effects;
     let mut list = ordered_inserts(inserts);
@@ -411,6 +594,7 @@ fn compile_inserts(
                     fx: plugins
                         .rt(id)
                         .map(|rt| Box::new(PluginFx::new(rt)) as Box<dyn Processor>),
+                    autos: param_autos(&ins.kind, false, &lanes.insert_params(id), to_frame),
                 };
             }
             let params = specs
@@ -423,6 +607,7 @@ fn compile_inserts(
                 bypass: ins.bypass,
                 params,
                 fx: create_effect(&ins.kind, sample_rate, &params),
+                autos: param_autos(&ins.kind, false, &lanes.insert_params(id), to_frame),
             }
         })
         .collect()
@@ -547,6 +732,7 @@ impl Arrangement {
             if silenced {
                 continue;
             }
+            let lanes = Lanes::new(&track.automation);
             let volume = if track.mute {
                 0.0
             } else {
@@ -567,13 +753,17 @@ impl Arrangement {
             } else {
                 track
                     .sends
-                    .values()
-                    .filter_map(|s| {
+                    .iter()
+                    .filter_map(|(send_id, s)| {
                         let gain = db_to_gain(s.level_db);
-                        (gain > 0.0).then_some(RtSend {
+                        let level = lanes
+                            .get(&LaneTarget::Send(send_id))
+                            .and_then(|p| RtLane::from_ticks(p, to_frame));
+                        (gain > 0.0 || level.is_some()).then_some(RtSend {
                             bus: reachable(&s.target)?,
                             gain,
                             pre_fader: s.pre_fader,
+                            level,
                         })
                     })
                     .collect()
@@ -714,6 +904,12 @@ impl Arrangement {
             };
             note_offs.sort_by_key(|n| (n.end, n.pitch));
             let skip_through = frozen_audio.and_then(|(f, _)| f.through_insert.as_deref());
+            let instrument_autos = match (&track.instrument, track.kind) {
+                (Some(instr), TrackKind::Instrument) if frozen_audio.is_none() => {
+                    param_autos(&instr.kind, true, &lanes.instrument_params(), &to_frame)
+                }
+                _ => Vec::new(),
+            };
             tracks.push(RtTrack {
                 id: id.clone(),
                 kind: match (track.kind, my_slot) {
@@ -725,9 +921,31 @@ impl Arrangement {
                 notes,
                 synth,
                 synth_params,
-                inserts: compile_inserts(&track.inserts, sample_rate, plugins, skip_through),
+                inserts: compile_inserts(
+                    &track.inserts,
+                    sample_rate,
+                    plugins,
+                    skip_through,
+                    &lanes,
+                    &to_frame,
+                ),
                 gain_l: volume * pl,
                 gain_r: volume * pr,
+                volume_db: track.volume_db,
+                pan: track.pan,
+                volume_auto: lanes
+                    .get(&LaneTarget::Volume)
+                    .and_then(|p| RtLane::from_ticks(p, to_frame)),
+                pan_auto: lanes
+                    .get(&LaneTarget::Pan)
+                    .and_then(|p| RtLane::from_ticks(p, to_frame))
+                    .map(|mut l| {
+                        for p in &mut l.points {
+                            p.1 = p.1.clamp(-1.0, 1.0);
+                        }
+                        l
+                    }),
+                instrument_autos,
                 output,
                 sends,
                 meter: tracks.len(),
@@ -749,6 +967,7 @@ impl Arrangement {
             });
         }
 
+        let master_lanes = Lanes::new(&project.master.automation);
         let mut meter_ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
         meter_ids.push(MASTER_METER.into());
         Self {
@@ -758,8 +977,18 @@ impl Arrangement {
                 .map(|_| [vec![0.0; MAX_BLOCK], vec![0.0; MAX_BLOCK]])
                 .collect(),
             tracks,
-            master_inserts: compile_inserts(&project.master.inserts, sample_rate, plugins, None),
+            master_inserts: compile_inserts(
+                &project.master.inserts,
+                sample_rate,
+                plugins,
+                None,
+                &master_lanes,
+                &to_frame,
+            ),
             master_gain: db_to_gain(project.master.volume_db),
+            master_auto: master_lanes
+                .get(&LaneTarget::Volume)
+                .and_then(|p| RtLane::from_ticks(p, to_frame)),
             meters: Arc::new(Meters::new(meter_ids)),
             end_frame,
             clicks: click_segments(project, sample_rate),
@@ -879,6 +1108,7 @@ pub(crate) mod tests {
             inserts: Default::default(),
             instrument: None,
             freeze: None,
+            automation: Default::default(),
         };
         track.clips.insert(
             "c".into(),

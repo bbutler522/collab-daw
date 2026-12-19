@@ -19,6 +19,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub mod automation;
+pub use automation::AutomationPoint;
 pub mod devices;
 pub mod tempo;
 pub use tempo::{TempoMap, TempoPoint};
@@ -32,7 +34,8 @@ pub type Id = String;
 /// clips. All new fields are optional, so schema 2 documents read as-is.
 /// 4: third-party plugins (`plugin` and `stateKey` on inserts and
 /// instruments) and frozen renders (`Track::freeze`). Also optional.
-pub const SCHEMA_VERSION: u32 = 4;
+/// 5: automation (`Track::automation`, `Master::automation`). Optional.
+pub const SCHEMA_VERSION: u32 = 5;
 pub const TICKS_PER_QUARTER: u32 = 960;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -56,6 +59,9 @@ pub struct Master {
     pub volume_db: f32,
     #[serde(default)]
     pub inserts: BTreeMap<Id, Insert>,
+    /// Automation points by id (see [`automation`]).
+    #[serde(default)]
+    pub automation: BTreeMap<Id, automation::AutomationPoint>,
 }
 
 impl Default for Master {
@@ -63,6 +69,7 @@ impl Default for Master {
         Self {
             volume_db: 0.0,
             inserts: BTreeMap::new(),
+            automation: BTreeMap::new(),
         }
     }
 }
@@ -117,6 +124,9 @@ pub struct Track {
     /// one of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freeze: Option<Freeze>,
+    /// Automation points by id (see [`automation`]).
+    #[serde(default)]
+    pub automation: BTreeMap<Id, automation::AutomationPoint>,
 }
 
 /// A third-party plugin, named the same way on every machine. Each machine

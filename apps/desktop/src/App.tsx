@@ -35,6 +35,7 @@ import {
   duplicateClip,
   initProjectDoc,
   isDocReadOnly,
+  removeAutomationPoints,
   removeClip,
   setAssetPeaksKey,
   setProjectName,
@@ -42,7 +43,16 @@ import {
   splitClip,
   versionProject,
   versionsJSON,
+  writeAutomation,
 } from "./project/doc";
+import {
+  type AutomationOwner,
+  type WritePass,
+  automatedValue,
+  hasLane,
+  nextWrite,
+  ownerKey,
+} from "./project/automation";
 import type { RangeRequest } from "./project/export";
 import { useProjectDoc } from "./project/useProject";
 import type { Id, Peaks, ProjectJSON, TrackKind, Version } from "./project/types";
@@ -56,6 +66,7 @@ import { type LiveTake, type Selection, Timeline } from "./ui/Timeline";
 import { VersionsPanel } from "./ui/VersionsPanel";
 import type { ArmControl } from "./ui/TrackHeader";
 import { ExportPanel } from "./ui/ExportPanel";
+import { AutomationContext, type AutomationApi } from "./ui/automationContext";
 import { Toolbar } from "./ui/Toolbar";
 import {
   MAX_PX_PER_QUARTER,
@@ -288,6 +299,61 @@ export default function App() {
   // ------------------------------------------------------------- plugins
 
   const plugins = usePlugins(doc, project, flash);
+
+  // ------------------------------------------------------------ automation
+
+  const [lanesShown, setLanesShown] = useState<Map<string, string[]>>(new Map());
+  const [writeLanes, setWriteLanes] = useState<Set<string>>(new Set());
+  const showLanes = useCallback((owner: AutomationOwner, lanes: string[] | null) => {
+    setLanesShown((prev) => {
+      const next = new Map(prev);
+      if (lanes) next.set(ownerKey(owner), lanes);
+      else next.delete(ownerKey(owner));
+      return next;
+    });
+  }, []);
+  const setWriteLane = useCallback((owner: AutomationOwner, lane: string, on: boolean) => {
+    setWriteLanes((prev) => {
+      const next = new Set(prev);
+      const key = `${ownerKey(owner)}|${lane}`;
+      if (on) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+  }, []);
+  // Plugin lanes need the plugin's parameter list.
+  useEffect(() => {
+    if (lanesShown.size === 0) return;
+    for (const slot of plugins.status.keys()) {
+      if (!plugins.params.has(slot) && plugins.status.get(slot)?.state === "ready") void plugins.loadParams(slot);
+    }
+  }, [lanesShown, plugins.status, plugins.params, plugins.loadParams]);
+
+  // Writing: each lane remembers the last point it wrote this pass, so a
+  // move replaces what was there since, and points are thinned out.
+  const lastWrites = useRef(new Map<string, WritePass>());
+  useEffect(() => {
+    if (!transport.playing) lastWrites.current.clear();
+  }, [transport.playing]);
+  const playheadTick = tempo.secondsToTick(transport.seconds);
+  const automationApi = useMemo<AutomationApi>(
+    () => ({
+      value: (owner, lane, fallback) => automatedValue(project, owner, lane, playheadTick, fallback),
+      automated: (owner, lane) => hasLane(project, owner, lane),
+      write: (owner, lane, value) => {
+        const key = `${ownerKey(owner)}|${lane}`;
+        if (!writeLanes.has(key) || !transport.playing || isDocReadOnly(doc)) return false;
+        const tick = Math.max(0, Math.round(tempo.secondsToTick(playheadSeconds())));
+        const pass = lastWrites.current.get(key) ?? null;
+        const step = nextWrite(pass, tick);
+        if (step.replace) removeAutomationPoints(doc, owner, [step.replace]);
+        const id = writeAutomation(doc, owner, lane, step.eraseFrom, tick, value);
+        lastWrites.current.set(key, { ...step.pass, id });
+        return true;
+      },
+    }),
+    [project, playheadTick, writeLanes, transport.playing, doc, tempo, playheadSeconds],
+  );
   const pluginSync = usePluginSync({
     doc,
     project,
@@ -1001,6 +1067,7 @@ export default function App() {
     : "Starting audio…";
 
   return (
+    <AutomationContext.Provider value={automationApi}>
     <div className="app">
       <Toolbar
         transport={transport}
@@ -1109,6 +1176,12 @@ export default function App() {
         liveTakes={liveTakes}
         playheadSeconds={playheadSeconds}
         following={following && transport.playing}
+        lanesShown={lanesShown}
+        onLanesShown={showLanes}
+        pluginParams={(slot) => plugins.params.get(slot)}
+        writeLanes={writeLanes}
+        onWriteLane={setWriteLane}
+        readOnly={isDocReadOnly(doc)}
       />
       <section className={`bottom-panel${bottomTab ? " open" : ""}`}>
         <div className="bottom-tabs" role="tablist">
@@ -1196,5 +1269,6 @@ export default function App() {
         {message && <span className="message">{message}</span>}
       </footer>
     </div>
+    </AutomationContext.Provider>
   );
 }

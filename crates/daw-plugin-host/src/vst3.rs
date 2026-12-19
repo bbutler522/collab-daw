@@ -79,6 +79,8 @@ mod imp {
         channel: i32,
         key: i32,
         velocity: f32,
+        param: u32,
+        value: f64,
     }
 
     #[repr(C)]
@@ -407,6 +409,8 @@ mod imp {
                     channel: 0,
                     key: 0,
                     velocity: 0.0,
+                    param: 0,
+                    value: 0.0,
                 }
             }; daw_plugin_ipc::MAX_EVENTS];
             let n = io.events.len().min(buf.len());
@@ -417,10 +421,13 @@ mod imp {
                         EventKind::NoteOn => 0,
                         EventKind::NoteOff => 1,
                         EventKind::AllNotesOff => 2,
+                        EventKind::ParamValue => 3,
                     },
                     channel: i32::from(e.channel),
                     key: i32::from(e.key),
                     velocity: f32::from(e.velocity) / 127.0,
+                    param: e.param,
+                    value: e.value,
                 };
             }
             let t = io.transport;

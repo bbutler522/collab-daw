@@ -62,7 +62,7 @@ describe("mixer", () => {
     expect(json.tracks[keys]).toMatchObject({ kind: "instrument", name: "Instrument 1" });
     expect(json.tracks[keys].instrument).toEqual({ kind: "synth", params: defaultParams("synth") });
     expect(json.tracks[bus]).toMatchObject({ kind: "bus", name: "Bus 1" });
-    expect(json.master).toEqual({ volumeDb: 0, inserts: {} });
+    expect(json.master).toEqual({ volumeDb: 0, inserts: {}, automation: {} });
   });
 
   it("routes to buses, sends, and never offers a loop", () => {

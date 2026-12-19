@@ -24,6 +24,7 @@
 import * as Y from "yjs";
 import {
   type Asset,
+  type AutomationPoint,
   type Clip,
   type Freeze,
   type Id,
@@ -70,6 +71,7 @@ const tracks = (doc: Y.Doc) => doc.getMap<Y.Map<unknown>>("tracks");
 const assets = (doc: Y.Doc) => doc.getMap<Asset>("assets");
 const master = (doc: Y.Doc) => doc.getMap<unknown>("master");
 const masterInserts = (doc: Y.Doc) => doc.getMap<Y.Map<unknown>>("masterInserts");
+const masterAutomation = (doc: Y.Doc) => doc.getMap<Y.Map<unknown>>("masterAutomation");
 const versions = (doc: Y.Doc) => doc.getMap<Version>("versions");
 
 function trackMap(doc: Y.Doc, trackId: Id): Y.Map<unknown> {
@@ -194,6 +196,7 @@ export function docToJSON(doc: Y.Doc): ProjectJSON {
     master: {
       volumeDb: (master(doc).get("volumeDb") as number | undefined) ?? 0,
       inserts: masterInserts(doc).toJSON() as Record<Id, Insert>,
+      automation: masterAutomation(doc).toJSON() as Record<Id, AutomationPoint>,
     },
   };
 }
@@ -228,7 +231,13 @@ export function migrateJSON(json: ProjectJSON): LoadedProject["legacyPaths"] {
 
 /** A track as a Y.Map, with every nested map present. */
 function trackToY(t: Track): Y.Map<unknown> {
-  return toYMap({ ...t, clips: t.clips ?? {}, sends: t.sends ?? {}, inserts: t.inserts ?? {} });
+  return toYMap({
+    ...t,
+    clips: t.clips ?? {},
+    sends: t.sends ?? {},
+    inserts: t.inserts ?? {},
+    automation: t.automation ?? {},
+  });
 }
 
 /** Builds a fresh document from a saved snapshot, migrating old schemas. */
@@ -243,6 +252,7 @@ export function docFromJSON(saved: ProjectJSON, savedVersions: Record<Id, Versio
     for (const [id, t] of Object.entries(json.tracks)) tracks(doc).set(id, trackToY(t));
     master(doc).set("volumeDb", json.master.volumeDb);
     for (const [id, ins] of Object.entries(json.master.inserts)) masterInserts(doc).set(id, toYMap(ins));
+    for (const [id, pt] of Object.entries(json.master.automation ?? {})) masterAutomation(doc).set(id, toYMap(pt));
     for (const [id, v] of Object.entries(savedVersions)) versions(doc).set(id, v);
   });
   return { doc, legacyPaths };
@@ -296,6 +306,7 @@ export function addTrack(doc: Y.Doc, fields: Partial<Omit<Track, "clips">> = {})
       output: null,
       sends: {},
       inserts: {},
+      automation: {},
       ...(kind === "instrument" ? { instrument: { kind: "synth", params: defaultParams("synth") } } : {}),
       ...fields,
     };
@@ -375,7 +386,10 @@ export function updateSend(doc: Y.Doc, trackId: Id, sendId: Id, patch: Partial<S
 }
 
 export function removeSend(doc: Y.Doc, trackId: Id, sendId: Id) {
-  edit(doc, () => childMap(trackMap(doc, trackId), "sends").delete(sendId));
+  edit(doc, () => {
+    childMap(trackMap(doc, trackId), "sends").delete(sendId);
+    deleteLanes(automationOf(doc, trackId), (lane) => lane === `send/${sendId}`);
+  });
 }
 
 /** Where an insert lives: a track's chain, or the master's (`null`). */
@@ -409,7 +423,79 @@ export function setInsertBypass(doc: Y.Doc, owner: ChainOwner, insertId: Id, byp
 }
 
 export function removeInsert(doc: Y.Doc, owner: ChainOwner, insertId: Id) {
-  edit(doc, () => insertsOf(doc, owner).delete(insertId));
+  edit(doc, () => {
+    insertsOf(doc, owner).delete(insertId);
+    deleteLanes(automationOf(doc, owner), (lane) => lane.startsWith(`insert/${insertId}/`));
+  });
+}
+
+// ------------------------------------------------------------- automation
+
+function automationOf(doc: Y.Doc, owner: ChainOwner): Y.Map<Y.Map<unknown>> {
+  return owner === null ? masterAutomation(doc) : childMap(trackMap(doc, owner), "automation");
+}
+
+function deleteLanes(points: Y.Map<Y.Map<unknown>>, match: (lane: string) => boolean) {
+  for (const [id, p] of [...points.entries()]) {
+    if (match(p.get("lane") as string)) points.delete(id);
+  }
+}
+
+/** Adds a point to a lane of a track (or the master, `null`). */
+export function addAutomationPoint(doc: Y.Doc, owner: ChainOwner, point: AutomationPoint): Id {
+  return edit(doc, () => {
+    const id = newId();
+    automationOf(doc, owner).set(id, toYMap(point));
+    return id;
+  });
+}
+
+export function moveAutomationPoint(doc: Y.Doc, owner: ChainOwner, pointId: Id, tick: number, value: number) {
+  edit(doc, () => {
+    const p = automationOf(doc, owner).get(pointId);
+    if (!p) return;
+    if (p.get("tick") !== tick) p.set("tick", tick);
+    if (p.get("value") !== value) p.set("value", value);
+  });
+}
+
+export function removeAutomationPoints(doc: Y.Doc, owner: ChainOwner, pointIds: Id[]) {
+  edit(doc, () => {
+    const points = automationOf(doc, owner);
+    for (const id of pointIds) points.delete(id);
+  });
+}
+
+/** Deletes every point of a lane. */
+export function clearLane(doc: Y.Doc, owner: ChainOwner, lane: string) {
+  edit(doc, () => deleteLanes(automationOf(doc, owner), (l) => l === lane));
+}
+
+/**
+ * Writing automation while playing: replaces the lane's points in
+ * (`fromTick`, `tick`] with one at `tick`. `fromTick` null just adds.
+ * Returns the new point's id.
+ */
+export function writeAutomation(
+  doc: Y.Doc,
+  owner: ChainOwner,
+  lane: string,
+  fromTick: number | null,
+  tick: number,
+  value: number,
+): Id {
+  return edit(doc, () => {
+    const points = automationOf(doc, owner);
+    if (fromTick !== null) {
+      for (const [id, p] of [...points.entries()]) {
+        const t = p.get("tick") as number;
+        if (p.get("lane") === lane && t > fromTick && t <= tick) points.delete(id);
+      }
+    }
+    const id = newId();
+    points.set(id, toYMap({ lane, tick, value } satisfies AutomationPoint));
+    return id;
+  });
 }
 
 /** Moves an insert one place earlier (-1) or later (+1) in its chain. */
@@ -710,6 +796,9 @@ export function restoreVersion(doc: Y.Doc, id: Id, author: string): boolean {
     const mi = masterInserts(doc);
     for (const iid of [...mi.keys()]) mi.delete(iid);
     for (const [iid, ins] of Object.entries(json.master.inserts)) mi.set(iid, toYMap(ins));
+    const ma = masterAutomation(doc);
+    for (const pid of [...ma.keys()]) ma.delete(pid);
+    for (const [pid, pt] of Object.entries(json.master.automation ?? {})) ma.set(pid, toYMap(pt));
   });
   return true;
 }

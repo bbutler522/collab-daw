@@ -28,6 +28,8 @@ import { DEVICES, EFFECT_KINDS, deviceSpec } from "../project/devices";
 import { findSlot, freezeHash, instrumentSlot, isFreezable, pluginKey, sortedInserts } from "../project/plugins";
 import type { Id, Insert, PluginRef, ProjectJSON, Track } from "../project/types";
 import { PLUGIN_KIND } from "../project/types";
+import { insertLane, instrumentLane, sendLane } from "../project/automation";
+import { useAutomation } from "./automationContext";
 import { DeviceEditor } from "./DeviceEditor";
 import { PluginPanel, statusBadge } from "./PluginPanel";
 import { KIND_BADGES, formatDb, formatPan } from "./TrackHeader";
@@ -70,9 +72,19 @@ function MeterBar({ peak }: { peak: number }) {
   );
 }
 
-function Fader({ value, onChange, label }: { value: number; onChange(db: number): void; label: string }) {
+function Fader({
+  value,
+  onChange,
+  label,
+  automated = false,
+}: {
+  value: number;
+  onChange(db: number): void;
+  label: string;
+  automated?: boolean;
+}) {
   return (
-    <div className="fader">
+    <div className={`fader${automated ? " automated" : ""}`}>
       <input
         type="range"
         min={-60}
@@ -82,7 +94,7 @@ function Fader({ value, onChange, label }: { value: number; onChange(db: number)
         onChange={(e) => onChange(Number(e.target.value))}
         onDoubleClick={() => onChange(0)}
         aria-label={label}
-        title={`${label} (double-click for 0 dB)`}
+        title={automated ? `${label} follows its automation lane` : `${label} (double-click for 0 dB)`}
       />
       <output>{formatDb(value)}</output>
     </div>
@@ -253,6 +265,11 @@ function Strip({
   onEdit(e: Editing | null): void;
   plugins: PluginsApi;
 }) {
+  const auto = useAutomation();
+  const pan = auto.value(id, "pan", track.pan);
+  const volume = auto.value(id, "volume", track.volumeDb);
+  const setPan = (v: number) => auto.write(id, "pan", v) || updateTrack(doc, id, { pan: v });
+  const setVolume = (v: number) => auto.write(id, "volume", v) || updateTrack(doc, id, { volumeDb: v });
   const frozen = plugins.frozen.has(id);
   const instrumentPlugins = plugins.list.plugins.filter((p) => p.instrument).sort(byName);
   const instrumentRef = track.instrument?.kind === PLUGIN_KIND ? track.instrument.plugin : undefined;
@@ -352,10 +369,14 @@ function Strip({
               min={-60}
               max={6}
               step={0.5}
-              value={s.levelDb}
-              onChange={(e) => updateSend(doc, id, sid, { levelDb: Number(e.target.value) })}
+              className={auto.automated(id, sendLane(sid)) ? "automated" : undefined}
+              value={auto.value(id, sendLane(sid), s.levelDb)}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                if (!auto.write(id, sendLane(sid), v)) updateSend(doc, id, sid, { levelDb: v });
+              }}
               aria-label={`Send level to ${busName(s.target)}`}
-              title={`${formatDb(s.levelDb)} dB`}
+              title={`${formatDb(auto.value(id, sendLane(sid), s.levelDb))} dB`}
             />
           </div>
         ))}
@@ -375,21 +396,29 @@ function Strip({
         </select>
       </div>
       <div className="strip-bottom">
-        <label className="pan" title="Pan (double-click to centre)">
+        <label
+          className={`pan${auto.automated(id, "pan") ? " automated" : ""}`}
+          title={auto.automated(id, "pan") ? "Pan follows its automation lane" : "Pan (double-click to centre)"}
+        >
           <input
             type="range"
             min={-1}
             max={1}
             step={0.01}
-            value={track.pan}
-            onChange={(e) => updateTrack(doc, id, { pan: Number(e.target.value) })}
-            onDoubleClick={() => updateTrack(doc, id, { pan: 0 })}
+            value={pan}
+            onChange={(e) => setPan(Number(e.target.value))}
+            onDoubleClick={() => setPan(0)}
             aria-label={`${track.name} pan`}
           />
-          <output>{formatPan(track.pan)}</output>
+          <output>{formatPan(pan)}</output>
         </label>
         <div className="fader-row">
-          <Fader value={track.volumeDb} onChange={(v) => updateTrack(doc, id, { volumeDb: v })} label={`${track.name} volume`} />
+          <Fader
+            value={volume}
+            onChange={setVolume}
+            label={`${track.name} volume`}
+            automated={auto.automated(id, "volume")}
+          />
           <MeterBar peak={peak} />
         </div>
         <div className="strip-buttons">
@@ -430,6 +459,7 @@ function Strip({
 }
 
 export function Mixer({ doc, project, plugins, freezes, meters, focusedTrack, onFocusTrack }: Props) {
+  const auto = useAutomation();
   const [editing, setEditing] = useState<Editing | null>(null);
   const tracks = Object.entries(project.tracks).sort(
     ([a, ta], [b, tb]) => ta.order - tb.order || a.localeCompare(b),
@@ -483,7 +513,11 @@ export function Mixer({ doc, project, plugins, freezes, meters, focusedTrack, on
             : null
         }
         onLoadParams={() => void plugins.loadParams(pluginSlot.slot)}
-        onParam={(pid, v) => setPluginParams(doc, pluginSlot.address, { [String(pid)]: v })}
+        onParam={(pid, v) => {
+          const lane =
+            pluginSlot.address.kind === "instrument" ? instrumentLane(String(pid)) : insertLane(pluginSlot.slot, String(pid));
+          if (!auto.write(pluginSlot.trackId, lane, v)) setPluginParams(doc, pluginSlot.address, { [String(pid)]: v });
+        }}
         onOpenEditor={() => void plugins.openEditor(pluginSlot.slot, `${pluginSlot.plugin.name} · ${where}`)}
         onCloseEditor={() => void plugins.closeEditor(pluginSlot.slot)}
         onReload={() => void plugins.reload(pluginSlot.slot)}
@@ -499,6 +533,8 @@ export function Mixer({ doc, project, plugins, freezes, meters, focusedTrack, on
           title={`${spec.label} · ${t.name}`}
           spec={spec}
           params={t.instrument?.params}
+          owner={editing.instrument}
+          lane={instrumentLane}
           onParam={(p, v) => setInstrumentParam(doc, editing.instrument, p, v)}
           onClose={() => setEditing(null)}
         />
@@ -517,6 +553,8 @@ export function Mixer({ doc, project, plugins, freezes, meters, focusedTrack, on
           title={`${spec.label} · ${where}`}
           spec={spec}
           params={ins.params}
+          owner={editing.owner}
+          lane={(p) => insertLane(editing.insertId, p)}
           onParam={(p, v) => setInsertParam(doc, editing.owner, editing.insertId, p, v)}
           onClose={() => setEditing(null)}
         />
@@ -556,7 +594,12 @@ export function Mixer({ doc, project, plugins, freezes, meters, focusedTrack, on
           />
           <div className="strip-bottom">
             <div className="fader-row">
-              <Fader value={project.master.volumeDb} onChange={(v) => setMasterVolume(doc, v)} label="Master volume" />
+              <Fader
+                value={auto.value(null, "volume", project.master.volumeDb)}
+                onChange={(v) => auto.write(null, "volume", v) || setMasterVolume(doc, v)}
+                label="Master volume"
+                automated={auto.automated(null, "volume")}
+              />
               <MeterBar peak={meters.master ?? 0} />
             </div>
           </div>

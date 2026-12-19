@@ -53,6 +53,7 @@ fn track(kind: TrackKind) -> Track {
         inserts: Default::default(),
         instrument: None,
         freeze: None,
+        automation: Default::default(),
     }
 }
 
@@ -525,4 +526,39 @@ fn export_renders_through_plugins_and_reports_missing_ones() {
     assert!((r[20_000] - expect).abs() < 1e-3);
     let mut manager = manager;
     manager.shutdown();
+}
+
+#[test]
+fn plugin_parameters_follow_automation() {
+    let (mut engine, mut r) = engine();
+    // The document says 0 dB; the lane holds it at -6 dB from the start.
+    let mut p = dc_project(vec![("g", plugin_insert(TEST_GAIN, &[("0", 0.0)]))]);
+    p.tracks.get_mut("t").unwrap().automation.insert(
+        "a".into(),
+        daw_model::AutomationPoint {
+            lane: "insert/g/0".into(),
+            tick: 0,
+            value: -6.0206,
+        },
+    );
+    engine.set_project(&p).unwrap();
+    engine.play().unwrap();
+    wait_ready(&mut engine, &mut r, "g");
+    render_until(&mut engine, &mut r, "automated to -6 dB", |b| {
+        (b[500] - 0.25).abs() < 1e-3
+    });
+
+    // Moving the lane moves the plugin, block by block.
+    p.tracks.get_mut("t").unwrap().automation.insert(
+        "a".into(),
+        daw_model::AutomationPoint {
+            lane: "insert/g/0".into(),
+            tick: 0,
+            value: -12.0412,
+        },
+    );
+    engine.set_project(&p).unwrap();
+    render_until(&mut engine, &mut r, "automated to -12 dB", |b| {
+        (b[500] - 0.125).abs() < 1e-3
+    });
 }

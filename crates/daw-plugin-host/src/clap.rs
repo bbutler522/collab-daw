@@ -1191,6 +1191,7 @@ impl HostedPlugin for ClapPlugin {
                 }
                 (EventKind::NoteOff, true) => AnyEvent::midi(t, [0x80 | e.channel, e.key, 0]),
                 (EventKind::AllNotesOff, true) => AnyEvent::midi(t, [0xb0, 123, 0]),
+                (EventKind::ParamValue, _) => AnyEvent::param(e.param, e.value, t),
             };
             if a.in_events.list.len() < MAX_IN_EVENTS {
                 a.in_events.list.push(ev);

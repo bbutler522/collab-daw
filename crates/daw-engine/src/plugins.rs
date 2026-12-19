@@ -112,11 +112,19 @@ impl PluginLookup for NoPlugins {
 /// An insert effect that runs in a host process.
 pub struct PluginFx {
     rt: RtPlugin,
+    /// Automation for the next block (capacity fixed up front).
+    events: Vec<daw_plugin_ipc::ShmEvent>,
 }
+
+/// Automated parameters one plugin insert takes per block.
+const MAX_AUTOMATED_PARAMS: usize = 64;
 
 impl PluginFx {
     pub fn new(rt: RtPlugin) -> Self {
-        Self { rt }
+        Self {
+            rt,
+            events: Vec::with_capacity(MAX_AUTOMATED_PARAMS),
+        }
     }
 }
 
@@ -147,7 +155,24 @@ impl Processor for PluginFx {
     fn process(&mut self, block: &mut AudioBlock<'_>) {
         // Late or dead: the buffers are left as they were, so audio passes
         // through untouched for that block.
-        let _: RtOutcome = process_plugin(&self.rt, block.left, block.right, &[], block.transport);
+        let _: RtOutcome = process_plugin(
+            &self.rt,
+            block.left,
+            block.right,
+            &self.events,
+            block.transport,
+        );
+        self.events.clear();
+    }
+
+    fn automate(&mut self, param: u32, value: f64) {
+        // While bypassed nothing is sent, so keep one (the latest) per parameter.
+        if let Some(e) = self.events.iter_mut().find(|e| e.param == param) {
+            e.value = value;
+        } else if self.events.len() < self.events.capacity() {
+            self.events
+                .push(daw_plugin_ipc::ShmEvent::param(0, param, value));
+        }
     }
 
     fn latency_frames(&self) -> u32 {

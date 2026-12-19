@@ -24,7 +24,7 @@ pub const MAX_BLOCK: usize = 2048;
 pub const MAX_EVENTS: usize = 512;
 
 const MAGIC: u32 = 0x5741_4443; // "CDAW"
-pub const LAYOUT_VERSION: u32 = 1;
+pub const LAYOUT_VERSION: u32 = 2;
 
 /// `Header::flags`: the transport is rolling.
 pub const FLAG_PLAYING: u32 = 1;
@@ -39,10 +39,13 @@ pub enum EventKind {
     NoteOff = 1,
     /// Silence every voice (stop, seek), with no release tail.
     AllNotesOff = 2,
+    /// Set parameter `param` to `value` (automation), in the plugin's own
+    /// units (plain for CLAP, normalized for VST3).
+    ParamValue = 3,
 }
 
-/// A note event at a frame offset into the block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// A note or parameter event at a frame offset into the block.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[repr(C)]
 pub struct ShmEvent {
     pub offset: u32,
@@ -50,6 +53,11 @@ pub struct ShmEvent {
     pub channel: u8,
     pub key: u8,
     pub velocity: u8,
+    /// [`EventKind::ParamValue`]: the parameter id.
+    pub param: u32,
+    pub _pad: u32,
+    /// [`EventKind::ParamValue`]: the value.
+    pub value: f64,
 }
 
 impl ShmEvent {
@@ -60,6 +68,7 @@ impl ShmEvent {
             channel: 0,
             key,
             velocity,
+            ..Default::default()
         }
     }
 
@@ -70,6 +79,7 @@ impl ShmEvent {
             channel: 0,
             key,
             velocity: 0,
+            ..Default::default()
         }
     }
 
@@ -81,10 +91,21 @@ impl ShmEvent {
         }
     }
 
+    pub fn param(offset: u32, param: u32, value: f64) -> Self {
+        Self {
+            offset,
+            kind: EventKind::ParamValue as u8,
+            param,
+            value,
+            ..Default::default()
+        }
+    }
+
     pub fn kind(&self) -> EventKind {
         match self.kind {
             1 => EventKind::NoteOff,
             2 => EventKind::AllNotesOff,
+            3 => EventKind::ParamValue,
             _ => EventKind::NoteOn,
         }
     }

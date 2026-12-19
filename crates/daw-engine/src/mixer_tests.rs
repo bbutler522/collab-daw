@@ -5,7 +5,7 @@ use crate::arrangement::tests::{project_with_clip, ramp_assets};
 use crate::arrangement::{Arrangement, RtKind};
 use crate::{Engine, MidiEvent, Renderer};
 use daw_model::{Clip, ClipSource, Insert, Instrument, Note, Project, Track, TrackKind, TrackSend};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 fn bus(name: &str, order: f64) -> Track {
     Track {
@@ -23,6 +23,7 @@ fn bus(name: &str, order: f64) -> Track {
         inserts: Default::default(),
         instrument: None,
         freeze: None,
+        automation: Default::default(),
     }
 }
 
@@ -358,4 +359,150 @@ fn play_at_starts_the_transport_on_the_exact_device_frame() {
     engine.play_at(100, 1000).unwrap();
     render(&mut r, 10);
     assert_eq!(engine.transport().frame, 1000 + 50 + 10);
+}
+
+fn point(lane: &str, tick: i64, value: f64) -> daw_model::AutomationPoint {
+    daw_model::AutomationPoint {
+        lane: lane.into(),
+        tick,
+        value,
+    }
+}
+
+/// Renders one frame at `frame` (one-frame blocks, so ramps are exact).
+fn frame_at(engine: &mut Engine, r: &mut Renderer, frame: u64) -> (f32, f32) {
+    engine.seek_frames(frame).unwrap();
+    let out = render(r, 1);
+    (out[0], out[1])
+}
+
+#[test]
+fn volume_and_pan_follow_their_automation() {
+    // 120 BPM at 1 kHz: 960 ticks = 500 frames. The source is a ramp.
+    let mut p = project_with_clip(0, 1920, 0);
+    let t = p.tracks.get_mut("t").unwrap();
+    t.volume_db = -40.0; // ignored while the lane has points
+    t.automation.insert("a".into(), point("volume", 0, 0.0));
+    t.automation
+        .insert("b".into(), point("volume", 960, -6.0206));
+    let (mut engine, mut r) = engine_with(&p, 1000);
+    engine.play().unwrap();
+    let (l, rr) = frame_at(&mut engine, &mut r, 250);
+    let expect = 250.0 * 10f32.powf(-3.0103 / 20.0);
+    assert!(
+        (l - expect).abs() < 0.05 && (rr - expect).abs() < 0.05,
+        "{l} {expect}"
+    );
+    // Holds after the last point.
+    let (l, _) = frame_at(&mut engine, &mut r, 800);
+    assert!((l - 400.0).abs() < 0.05, "{l}");
+
+    // The bottom of the range is silence; pan follows its own lane.
+    let t = p.tracks.get_mut("t").unwrap();
+    t.automation
+        .insert("c".into(), point("volume", 1200, -60.0));
+    t.automation.insert("p".into(), point("pan", 0, 1.0));
+    engine.set_project(&p).unwrap();
+    let (l, rr) = frame_at(&mut engine, &mut r, 400);
+    assert_eq!(l, 0.0, "panned right");
+    assert!(rr > 0.0);
+    let (_, rr) = frame_at(&mut engine, &mut r, 700);
+    assert_eq!(rr, 0.0, "faded to silence");
+}
+
+#[test]
+fn ramps_within_a_block_instead_of_stepping() {
+    let mut p = project_with_clip(0, 1920, 0);
+    let t = p.tracks.get_mut("t").unwrap();
+    t.automation.insert("a".into(), point("volume", 0, -60.0));
+    t.automation.insert("b".into(), point("volume", 1920, 0.0));
+    let (mut engine, mut r) = engine_with(&p, 1000);
+    engine.seek_frames(0).unwrap();
+    engine.play().unwrap();
+    let out = render(&mut r, 1000);
+    // Gain only ever rises (source rises too), with no jumps at block edges.
+    // (Away from the 2-frame declicks at the clip edges.)
+    let gains: Vec<f32> = (5..990).map(|i| out[i * 2] / i as f32).collect();
+    assert!(gains.windows(2).all(|w| w[1] >= w[0] - 1e-6));
+}
+
+#[test]
+fn send_and_master_levels_follow_automation() {
+    let mut p = project_with_clip(0, 1920, 0);
+    p.tracks.insert("fx".into(), bus("FX", 3.0));
+    let t = p.tracks.get_mut("t").unwrap();
+    t.volume_db = -200.0;
+    t.sends.insert(
+        "s".into(),
+        TrackSend {
+            target: "fx".into(),
+            level_db: -200.0, // off, but the lane brings it in
+            pre_fader: false,
+        },
+    );
+    t.automation.insert("s1".into(), point("send/s", 0, 0.0));
+    t.automation
+        .insert("s2".into(), point("send/s", 960, -60.0));
+    p.master
+        .automation
+        .insert("m".into(), point("volume", 0, -6.0206));
+    let (mut engine, mut r) = engine_with(&p, 1000);
+    engine.play().unwrap();
+    let (l, _) = frame_at(&mut engine, &mut r, 100);
+    assert_eq!(l, 0.0, "post-fader send of a silent track");
+    p.tracks
+        .get_mut("t")
+        .unwrap()
+        .sends
+        .get_mut("s")
+        .unwrap()
+        .pre_fader = true;
+    engine.set_project(&p).unwrap();
+    // Pre-fader: the send (automated) times the master (automated to -6 dB).
+    let (l, _) = frame_at(&mut engine, &mut r, 100);
+    let send_db = -60.0 * 100.0 / 500.0;
+    let expect = 100.0 * 10f32.powf(send_db / 20.0) * 0.5;
+    assert!((l - expect).abs() < 0.05, "{l} {expect}");
+    let (l, _) = frame_at(&mut engine, &mut r, 600);
+    assert_eq!(l, 0.0, "send automated down to silence");
+}
+
+#[test]
+fn built_in_effect_and_synth_parameters_follow_automation() {
+    let mut p = project_with_clip(0, 1920, 0);
+    let t = p.tracks.get_mut("t").unwrap();
+    t.inserts.insert(
+        "eq".into(),
+        Insert {
+            order: 1.0,
+            kind: "eq".into(),
+            bypass: false,
+            params: BTreeMap::new(),
+            plugin: None,
+            state_key: None,
+        },
+    );
+    // The EQ's low shelf at +18 dB (clamped from 30) lifts a slow ramp.
+    t.automation
+        .insert("e1".into(), point("insert/eq/lowGain", 0, 30.0));
+    t.automation
+        .insert("bad".into(), point("insert/eq/noSuchParam", 0, 1.0));
+    let arr = Arrangement::compile(
+        &p,
+        &ramp_assets(1000, 1000),
+        1000,
+        None,
+        &crate::plugins::NoPlugins,
+    );
+    let autos = &arr.tracks[0].inserts[0].autos;
+    assert_eq!(autos.len(), 1, "unknown parameters are ignored");
+    assert_eq!(autos[0].lane.points, vec![(0, 18.0)]);
+
+    let mut k = instrument_track(&[(69.0, 0, 960)]);
+    k.automation
+        .insert("i".into(), point("instrument/cutoff", 0, 500.0));
+    let mut p = Project::new("p");
+    p.tracks.insert("k".into(), k);
+    let arr = Arrangement::compile(&p, &HashMap::new(), 1000, None, &crate::plugins::NoPlugins);
+    assert_eq!(arr.tracks[0].instrument_autos.len(), 1);
 }
