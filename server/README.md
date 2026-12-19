@@ -70,8 +70,23 @@ mail catcher at http://127.0.0.1:54324.
 | `S3_UPLOAD_PREFIX` | `uploads/` | Where uploads wait to be checked in: `<prefix><project>/<sha256>` |
 | `ACCESS_RECHECK_MS` | `15000` | How often open connections are re-checked against memberships |
 | `COMPACT_AFTER` | `100` | Fold a document's update log into its snapshot after this many updates |
+| `STUN_URLS` | `stun:stun.l.google.com:19302` | Comma-separated STUN servers handed to jam players (empty for none) |
+| `TURN_URLS` | unset | Comma-separated TURN servers, e.g. `turn:turn.example.com:3478,turns:turn.example.com:5349` |
+| `TURN_SECRET` | unset | coturn's `static-auth-secret`; players get credentials valid for `TURN_TTL_SECONDS` |
+| `TURN_TTL_SECONDS` | `43200` | How long TURN credentials last |
 
 For a real deployment, see [docs/deployment.md](../docs/deployment.md).
+
+## Live jam signaling
+
+Jam audio goes peer to peer (WebRTC); the server only introduces the
+players and relays each connection's offer and answer, as Hocuspocus
+stateless messages on the project's socket (`src/jam.ts`). So only members
+can jam, and the server stamps every player with `canPlay` from their role:
+owners and editors play, viewers listen. Clients never assert their own
+role. A removed member's socket closes, which takes them out of the jam.
+Joining also hands out the STUN servers and, if configured, short-lived
+TURN credentials in coturn's REST format.
 
 ## Asset API
 

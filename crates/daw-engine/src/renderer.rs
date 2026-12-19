@@ -4,6 +4,7 @@ use crate::arrangement::{
     for_each_beat, transport_at, Arrangement, ClickSegment, RtClip, RtInsert, RtKind, RtTrack,
 };
 use crate::input::InputShared;
+use crate::jam_io::{DeviceClock, FrameRing, JamFlags, PlayoutRing, ScheduledStart};
 use crate::processor::AudioBlock;
 use daw_plugin_ipc::{ShmEvent, Transport};
 use rtrb::{Consumer, Producer};
@@ -40,6 +41,17 @@ pub enum Command {
     },
     /// A note played live, for the track receiving MIDI input.
     Midi(MidiEvent),
+    /// Start playing from a position at an exact device frame (jamming:
+    /// everyone starts together).
+    PlayAt(ScheduledStart),
+}
+
+/// The renderer's ends of the jam hand-offs (see [`crate::jam_io`]).
+pub(crate) struct JamParts {
+    pub live: Arc<FrameRing>,
+    pub playout: Arc<PlayoutRing>,
+    pub clock: Arc<DeviceClock>,
+    pub flags: Arc<JamFlags>,
 }
 
 /// A live note on or off. Velocity 0 is note-off.
@@ -249,6 +261,18 @@ pub struct Renderer {
     scratch_r: Vec<f32>,
     master_l: Vec<f32>,
     master_r: Vec<f32>,
+    jam: JamParts,
+    /// Frames rendered since the stream started, playing or not: the
+    /// timeline jam playout is scheduled on.
+    device_frame: u64,
+    /// A jam start waiting for its device frame.
+    pending_start: Option<ScheduledStart>,
+    /// The live track's output this block (what this player sends).
+    live_l: Vec<f32>,
+    live_r: Vec<f32>,
+    /// Remote audio this block.
+    remote_l: Vec<f32>,
+    remote_r: Vec<f32>,
 }
 
 impl Renderer {
@@ -258,6 +282,7 @@ impl Renderer {
         shared: Arc<Shared>,
         input: Arc<InputShared>,
         midi_recorded: Producer<RecordedMidi>,
+        jam: JamParts,
         sample_rate: u32,
     ) -> Self {
         Self {
@@ -279,6 +304,13 @@ impl Renderer {
             scratch_r: vec![0.0; MAX_BLOCK],
             master_l: vec![0.0; MAX_BLOCK],
             master_r: vec![0.0; MAX_BLOCK],
+            jam,
+            device_frame: 0,
+            pending_start: None,
+            live_l: vec![0.0; MAX_BLOCK],
+            live_r: vec![0.0; MAX_BLOCK],
+            remote_l: vec![0.0; MAX_BLOCK],
+            remote_r: vec![0.0; MAX_BLOCK],
         }
     }
 
@@ -296,6 +328,7 @@ impl Renderer {
                     }
                 }
                 Command::Pause => {
+                    self.pending_start = None;
                     self.stop_recording();
                     self.count_in = None;
                     self.playing = false;
@@ -341,6 +374,11 @@ impl Renderer {
                     self.metronome.gain = gain;
                 }
                 Command::Midi(event) => self.play_live(event),
+                Command::PlayAt(start) => {
+                    if !self.recording {
+                        self.pending_start = Some(start);
+                    }
+                }
             }
             self.shared.processed.fetch_add(1, Ordering::Release);
         }
@@ -427,22 +465,41 @@ impl Renderer {
                     total as f64 / rate * PLUGIN_SHARE_OF_CALLBACK,
                 ),
         ));
+        let jam = self.jam.flags.active.load(Ordering::Relaxed);
+        if jam {
+            self.jam.clock.publish(self.device_frame);
+        }
         let mut done = 0;
         let mut peak_l = 0.0f32;
         let mut peak_r = 0.0f32;
         while done < total {
-            let frames = (total - done).min(MAX_BLOCK);
+            let mut frames = (total - done).min(MAX_BLOCK);
+            if let Some(start) = self.pending_start {
+                if start.device_frame <= self.device_frame {
+                    self.start_scheduled(start);
+                } else {
+                    // Render up to the start exactly, then start.
+                    let until = (start.device_frame - self.device_frame) as usize;
+                    frames = frames.min(until);
+                }
+            }
             let chunk = &mut out[done * channels..(done + frames) * channels];
+            if jam {
+                self.live_l[..frames].fill(0.0);
+                self.live_r[..frames].fill(0.0);
+            }
 
             if let Some(ci) = self.count_in.as_mut() {
                 // Clicks only; the transport waits.
                 let n = frames.min(ci.left as usize);
-                self.metronome
-                    .render(&mut chunk[..n * channels], channels, &ci.grid, ci.elapsed);
+                let chunk = &mut chunk[..n * channels];
+                self.metronome.render(chunk, channels, &ci.grid, ci.elapsed);
                 ci.elapsed += n as u64;
                 ci.left -= n as u64;
+                let finished = ci.left == 0;
+                self.mix_jam(jam, chunk, channels, n);
                 done += n;
-                if ci.left == 0 {
+                if finished {
                     self.count_in = None;
                     self.playing = true;
                     // Frames into this callback count as input already
@@ -453,16 +510,17 @@ impl Renderer {
             }
             if !self.playing {
                 // Stopped: no clips, but live notes and effect tails still sound.
-                self.render_block(chunk, channels, frames, false);
+                self.render_block(chunk, channels, frames, false, jam);
                 for frame in chunk.chunks_exact(channels) {
                     peak_l = peak_l.max(frame[0].abs());
                     peak_r = peak_r.max(frame[channels.min(2) - 1].abs());
                 }
+                self.mix_jam(jam, chunk, channels, frames);
                 done += frames;
                 continue;
             }
 
-            self.render_block(chunk, channels, frames, true);
+            self.render_block(chunk, channels, frames, true, jam);
             if self.metronome.enabled {
                 self.metronome
                     .render(chunk, channels, &self.arrangement.clicks, self.position);
@@ -471,10 +529,46 @@ impl Renderer {
                 peak_l = peak_l.max(frame[0].abs());
                 peak_r = peak_r.max(frame[channels.min(2) - 1].abs());
             }
+            self.mix_jam(jam, chunk, channels, frames);
             self.position += frames as u64;
             done += frames;
         }
         self.publish(peak_l, peak_r);
+    }
+
+    /// Starts the transport for a jam start whose device frame has come
+    /// (or passed: then from as far in as the others already are).
+    fn start_scheduled(&mut self, start: ScheduledStart) {
+        self.pending_start = None;
+        self.count_in = None;
+        self.position = start.position + (self.device_frame - start.device_frame);
+        self.playing = true;
+        self.release_sequenced_notes();
+    }
+
+    /// Hands this block's live-track output to the jam session, mixes in
+    /// remote players, and advances the device clock.
+    fn mix_jam(&mut self, jam: bool, chunk: &mut [f32], channels: usize, frames: usize) {
+        if jam && frames > 0 {
+            let at = self.device_frame;
+            self.jam
+                .live
+                .write(at, &self.live_l[..frames], &self.live_r[..frames]);
+            let gain = f32::from_bits(self.jam.flags.gain.load(Ordering::Relaxed));
+            let (l, r) = (&mut self.remote_l[..frames], &mut self.remote_r[..frames]);
+            l.fill(0.0);
+            r.fill(0.0);
+            self.jam.playout.take(at, l, r, gain);
+            for (i, frame) in chunk.chunks_exact_mut(channels).enumerate() {
+                if channels == 1 {
+                    frame[0] += 0.5 * (l[i] + r[i]);
+                } else {
+                    frame[0] += l[i];
+                    frame[1] += r[i];
+                }
+            }
+        }
+        self.device_frame += frames as u64;
     }
 
     fn publish(&self, peak_l: f32, peak_r: f32) {
@@ -494,7 +588,14 @@ impl Renderer {
     /// Renders the mix graph for one block into `out`. With `playing`
     /// false, clips and clip notes are skipped but synths and effects still
     /// run, so live playing and reverb tails are heard while stopped.
-    fn render_block(&mut self, out: &mut [f32], channels: usize, frames: usize, playing: bool) {
+    fn render_block(
+        &mut self,
+        out: &mut [f32],
+        channels: usize,
+        frames: usize,
+        playing: bool,
+        jam: bool,
+    ) {
         let block_start = self.position;
         let block_end = block_start + frames as u64;
         let sample_rate = self.arrangement.sample_rate;
@@ -599,6 +700,11 @@ impl Renderer {
                 peak = peak.max(left[i].abs()).max(right[i].abs());
             }
             meters.report(track.meter, peak);
+            if jam && track.live {
+                // What this player sends to a jam: the track they're playing.
+                self.live_l[..frames].copy_from_slice(left);
+                self.live_r[..frames].copy_from_slice(right);
+            }
 
             for send in track.sends.iter().filter(|s| !s.pre_fader) {
                 let [bl, br] = &mut buses[send.bus];

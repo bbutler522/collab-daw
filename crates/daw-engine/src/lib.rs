@@ -26,6 +26,7 @@ pub mod freeze;
 pub mod input;
 #[cfg(feature = "device")]
 pub mod input_device;
+pub mod jam_io;
 pub mod midi;
 #[cfg(feature = "device")]
 pub mod midi_input;

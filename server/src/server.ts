@@ -9,7 +9,9 @@
 // Access: every connection presents a Supabase access token. Owners and
 // editors get a read-write connection, viewers a read-only one (the server
 // drops their document updates but relays their presence), and anyone else
-// is refused. Open connections are re-checked against the database every
+// is refused. Live jams (jam.ts) use the same sockets: players are
+// introduced to each other and their WebRTC offers relayed, with owners and
+// editors marked as players and viewers as listeners. Open connections are re-checked against the database every
 // `accessRecheckMs`, so removing someone or changing their role applies
 // within seconds: a removed member is disconnected, and someone whose role
 // changes reconnects with the new one.
@@ -24,12 +26,15 @@ import { type BlobStore, FsBlobStore, S3BlobStore } from "./blobStore.js";
 import type { Config } from "./config.js";
 import { Access, AssetIndex, type Role, canEdit, createPool } from "./db.js";
 import { type DocStore, PgDocStore } from "./docStore.js";
+import { JamRooms } from "./jam.js";
 import { isProjectId } from "./names.js";
 
 /** Per-connection context, set when the connection is authenticated. */
 export interface ConnectionContext {
   user: User;
   role: Role;
+  /** Set while this connection is in the project's live jam. */
+  jam?: { id: string; name: string };
 }
 
 export interface CollabServer {
@@ -37,6 +42,8 @@ export interface CollabServer {
   blobs: BlobStore;
   docs: DocStore;
   pool: pg.Pool;
+  /** Live jam signaling (see jam.ts). */
+  jams: JamRooms;
   listen(): Promise<void>;
   /** Runs one access re-check now (tests; normally on a timer). */
   recheckAccess(): Promise<void>;
@@ -72,6 +79,7 @@ export function createCollabServer(config: Config, deps: ServerDeps = {}): Colla
   const blobs: BlobStore = config.s3
     ? new S3BlobStore(config.s3, config.maxAssetBytes)
     : new FsBlobStore(join(config.dataDir, "assets"), config.maxAssetBytes);
+  const jams = new JamRooms(config.jam);
 
   const server = new Server<ConnectionContext>({
     port: config.port,
@@ -104,6 +112,15 @@ export function createCollabServer(config: Config, deps: ServerDeps = {}): Colla
 
     async onStoreDocument({ document, documentName }) {
       await docs.store(documentName, document);
+    },
+
+    // Live jam signaling rides on the project socket (stateless messages).
+    async onStateless({ connection, documentName, payload }) {
+      jams.handle(documentName, connection, payload);
+    },
+
+    async onDisconnect({ documentName, context }) {
+      jams.disconnected(documentName, context);
     },
 
     async afterUnloadDocument({ documentName }) {
@@ -157,6 +174,7 @@ export function createCollabServer(config: Config, deps: ServerDeps = {}): Colla
     blobs,
     docs,
     pool,
+    jams,
     async listen() {
       await server.listen();
       timer = setInterval(() => {

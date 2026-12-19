@@ -17,6 +17,8 @@ export interface S3Config {
   uploadPrefix: string;
 }
 
+import type { JamConfig } from "./jam.js";
+
 export interface AuthConfig {
   /**
    * The Supabase project URL, e.g. https://abcd.supabase.co or
@@ -51,6 +53,8 @@ export interface Config {
   accessRecheckMs: number;
   /** Fold a document's update log into its snapshot after this many updates. */
   compactAfter: number;
+  /** STUN and TURN servers handed to jam players. */
+  jam: JamConfig;
   quiet: boolean;
 }
 
@@ -60,6 +64,13 @@ function required(env: NodeJS.ProcessEnv, name: string): string {
   const value = env[name];
   if (!value) throw new ConfigError(`${name} is required (see server/README.md)`);
   return value;
+}
+
+function list(value: string): string[] {
+  return value
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
 }
 
 export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Config {
@@ -90,6 +101,12 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Config {
     s3,
     accessRecheckMs: Number(env.ACCESS_RECHECK_MS || 15_000),
     compactAfter: Number(env.COMPACT_AFTER || 100),
+    jam: {
+      stunUrls: list(env.STUN_URLS ?? "stun:stun.l.google.com:19302"),
+      turnUrls: list(env.TURN_URLS ?? ""),
+      turnSecret: env.TURN_SECRET || null,
+      turnTtlSeconds: Number(env.TURN_TTL_SECONDS || 12 * 3600),
+    },
     quiet: env.QUIET === "1",
   };
 }

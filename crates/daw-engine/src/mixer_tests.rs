@@ -301,3 +301,61 @@ fn live_midi_plays_while_stopped_and_is_recorded() {
     assert_eq!(midi[0].event.velocity, 0);
     let _ = before;
 }
+
+#[test]
+fn jam_taps_the_live_track_and_mixes_remote_audio_by_device_frame() {
+    let mut p = Project::new("jam");
+    p.tracks.insert("k".into(), instrument_track(&[]));
+    let (mut engine, mut r) = engine_with(&p, 48_000);
+    let jam = engine.jam_io();
+    engine.set_midi_target(Some("k".into())).unwrap();
+    render(&mut r, 480);
+    assert_eq!(jam.live.written(), 0, "nothing tapped until jamming");
+
+    jam.set_active(true);
+    engine
+        .midi(MidiEvent {
+            pitch: 60,
+            velocity: 100,
+        })
+        .unwrap();
+    // Remote audio due at device frame 1000 (480 frames rendered so far).
+    assert_eq!(jam.playout.add(1000, &[0.25; 10], &[0.5; 10]), 0);
+    jam.set_gain(2.0);
+    let out = render(&mut r, 960);
+    assert_eq!(jam.live.written(), 1440, "tap indexed by device frame");
+    let (mut l, mut rr) = (vec![0.0; 960], vec![0.0; 960]);
+    assert!(jam.live.read(480, &mut l, &mut rr));
+    assert!(l.iter().any(|s| s.abs() > 0.05), "the live synth is sent");
+    // The output is the synth plus the remote audio at frame 1000 (520
+    // frames into this render), doubled by the jam gain.
+    let i = 520;
+    assert!((out[i * 2] - (l[i] + 0.5)).abs() < 1e-6);
+    assert!((out[i * 2 + 1] - (rr[i] + 1.0)).abs() < 1e-6);
+    let (fr, _) = jam.output_clock.read().unwrap();
+    assert!(fr >= 480);
+}
+
+#[test]
+fn play_at_starts_the_transport_on_the_exact_device_frame() {
+    let p = project_with_clip(0, 1920 * 4, 0);
+    let (mut engine, mut r) = engine_with(&p, 1000);
+    for (id, audio) in ramp_assets(1000, 4000) {
+        engine.insert_asset(id, audio);
+    }
+    render(&mut r, 100);
+    engine.play_at(130, 50).unwrap();
+    let out = render(&mut r, 50);
+    // Frames 100..130 stopped, then the clip from position 50.
+    assert!(out[..60].iter().all(|&s| s == 0.0));
+    assert_eq!(out[60], 50.0);
+    assert_eq!(out[62], 51.0);
+    assert!(engine.transport().playing);
+    assert_eq!(engine.transport().frame, 70);
+
+    // A start that's already past begins as far in as it should be.
+    engine.pause().unwrap();
+    engine.play_at(100, 1000).unwrap();
+    render(&mut r, 10);
+    assert_eq!(engine.transport().frame, 1000 + 50 + 10);
+}
