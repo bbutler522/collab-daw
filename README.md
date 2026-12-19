@@ -9,6 +9,8 @@ audio and MIDI, a mixer with buses, sends, built-in effects and hosted
 CLAP/VST3 plugins, and named versions, all of which several people can edit
 live through a small sync server. See
 [docs/architecture.md](docs/architecture.md) and [docs/plugins.md](docs/plugins.md).
+Installers for macOS and Windows are built by the Release workflow; see
+[docs/releasing.md](docs/releasing.md).
 
 ## What works
 
