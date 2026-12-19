@@ -1,0 +1,172 @@
+# Deploys the hosted backend (docs/deployment.md):
+#   1. Supabase: applies the migrations, sets the collab_sync login, the
+#      sign-in email templates and SMTP
+#   2. Checks the sync server's configuration against the real services
+#      (Postgres, R2, TURN) before touching the running server
+#   3. Fly.io: sets the server's secrets and deploys server/
+#   4. Checks the deployed server from outside
+#
+# Runs on pushes to main that change the backend, and by hand from the
+# Actions tab. Until the backend's settings exist, pushes skip it quietly.
+name: Deploy backend
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - server/**
+      - supabase/migrations/**
+      - supabase/templates/**
+      - scripts/deploy/**
+      - .github/workflows/deploy-backend.yml
+
+# Never two deploys at once, and never cancel one halfway.
+concurrency:
+  group: deploy-backend
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      # Supabase
+      SUPABASE_PROJECT_REF: ${{ vars.SUPABASE_PROJECT_REF }}
+      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+      SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+      SMTP_HOST: ${{ vars.SMTP_HOST }}
+      SMTP_PORT: ${{ vars.SMTP_PORT }}
+      SMTP_USER: ${{ vars.SMTP_USER }}
+      SMTP_SENDER: ${{ vars.SMTP_SENDER }}
+      SMTP_PASS: ${{ secrets.SMTP_PASS }}
+      # Cloudflare: R2 and TURN
+      R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
+      R2_BUCKET: ${{ vars.R2_BUCKET }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      CLOUDFLARE_TURN_KEY_ID: ${{ vars.CLOUDFLARE_TURN_KEY_ID }}
+      CLOUDFLARE_TURN_API_TOKEN: ${{ secrets.CLOUDFLARE_TURN_API_TOKEN }}
+      # Fly.io
+      FLY_APP: ${{ vars.FLY_APP }}
+      FLY_REGION: ${{ vars.FLY_REGION }}
+      FLY_ORG: ${{ vars.FLY_ORG }}
+      FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+    steps:
+      - name: Backend settings
+        id: settings
+        run: |
+          missing=()
+          for name in SUPABASE_PROJECT_REF SUPABASE_ACCESS_TOKEN SUPABASE_DB_PASSWORD \
+                      R2_ACCOUNT_ID R2_BUCKET R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY \
+                      FLY_APP FLY_API_TOKEN; do
+            [ -n "${!name}" ] || missing+=("$name")
+          done
+          if [ -n "$CLOUDFLARE_TURN_KEY_ID" ] && [ -z "$CLOUDFLARE_TURN_API_TOKEN" ]; then missing+=(CLOUDFLARE_TURN_API_TOKEN); fi
+          if [ -n "$SMTP_HOST" ]; then
+            for name in SMTP_USER SMTP_PASS SMTP_SENDER; do [ -n "${!name}" ] || missing+=("$name"); done
+          fi
+          if [ ${#missing[@]} -eq 0 ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          elif [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            echo "::notice::Backend not set up yet (missing ${missing[*]}); skipping. See docs/deployment.md."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Missing repository settings: ${missing[*]}. See docs/deployment.md."
+            exit 1
+          fi
+
+      - if: steps.settings.outputs.ready == 'true'
+        uses: actions/checkout@v4
+
+      - if: steps.settings.outputs.ready == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+
+      - if: steps.settings.outputs.ready == 'true'
+        uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Apply database migrations
+        if: steps.settings.outputs.ready == 'true'
+        run: supabase db push --remote="$SUPABASE_PROJECT_REF" --password "$SUPABASE_DB_PASSWORD" --yes
+
+      - name: Configure Supabase
+        id: supabase
+        if: steps.settings.outputs.ready == 'true'
+        run: node scripts/deploy/supabase-configure.mjs
+
+      - name: Build the sync server
+        if: steps.settings.outputs.ready == 'true'
+        working-directory: server
+        run: npm ci && npm run build
+
+      # The same environment the server will get, written once and used by
+      # both the check and Fly.
+      - name: Server environment
+        if: steps.settings.outputs.ready == 'true'
+        env:
+          DATABASE_URL: ${{ steps.supabase.outputs.database_url }}
+          SUPABASE_URL: ${{ steps.supabase.outputs.supabase_url }}
+        run: |
+          umask 077
+          {
+            echo "DATABASE_URL=$DATABASE_URL"
+            echo "SUPABASE_URL=$SUPABASE_URL"
+            echo "S3_BUCKET=$R2_BUCKET"
+            echo "S3_ENDPOINT=https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com"
+            echo "S3_ACCESS_KEY_ID=$R2_ACCESS_KEY_ID"
+            echo "S3_SECRET_ACCESS_KEY=$R2_SECRET_ACCESS_KEY"
+            if [ -n "$CLOUDFLARE_TURN_KEY_ID" ]; then
+              echo "CLOUDFLARE_TURN_KEY_ID=$CLOUDFLARE_TURN_KEY_ID"
+              echo "CLOUDFLARE_TURN_API_TOKEN=$CLOUDFLARE_TURN_API_TOKEN"
+            fi
+          } > "$RUNNER_TEMP/server.env"
+
+      - name: Check the configuration against the real services
+        if: steps.settings.outputs.ready == 'true'
+        working-directory: server
+        run: node --env-file="$RUNNER_TEMP/server.env" dist/check.js
+
+      - if: steps.settings.outputs.ready == 'true'
+        uses: superfly/flyctl-actions/setup-flyctl@master
+
+      - name: Deploy to Fly.io
+        if: steps.settings.outputs.ready == 'true'
+        run: |
+          if ! flyctl status --app "$FLY_APP" > /dev/null 2>&1; then
+            flyctl apps create "$FLY_APP" --org "${FLY_ORG:-personal}"
+          fi
+          flyctl secrets import --stage --app "$FLY_APP" < "$RUNNER_TEMP/server.env"
+          # One machine only: a second would split open projects (server/fly.toml).
+          flyctl deploy server --config server/fly.toml --app "$FLY_APP" \
+            --primary-region "${FLY_REGION:-iad}" --ha=false --remote-only
+          rm -f "$RUNNER_TEMP/server.env"
+
+      - name: Check the deployed server
+        if: steps.settings.outputs.ready == 'true'
+        run: node scripts/deploy/smoke.mjs "https://$FLY_APP.fly.dev"
+
+      - name: Summary
+        if: steps.settings.outputs.ready == 'true'
+        env:
+          SUPABASE_URL: ${{ steps.supabase.outputs.supabase_url }}
+          PUBLISHABLE_KEY: ${{ steps.supabase.outputs.publishable_key }}
+        run: |
+          {
+            echo "### Backend deployed"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Supabase | $SUPABASE_URL |"
+            echo "| Sync server | wss://$FLY_APP.fly.dev |"
+            echo "| Publishable key | \`$PUBLISHABLE_KEY\` |"
+            echo
+            echo "Release builds pick these up automatically (scripts/deploy/backend-env.mjs)."
+          } >> "$GITHUB_STEP_SUMMARY"

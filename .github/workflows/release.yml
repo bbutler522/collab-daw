@@ -192,15 +192,23 @@ jobs:
           node scripts/release-config.mjs ${{ matrix.target }}
           cat apps/desktop/src-tauri/tauri.release.conf.json
 
+      # Where the app finds its backend (docs/deployment.md): the VITE_
+      # variables, or derived from the backend's own settings. Unset, it
+      # falls back to a local Supabase and sync server.
+      - name: Backend addresses
+        env:
+          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_KEY: ${{ vars.VITE_SUPABASE_KEY }}
+          VITE_SYNC_URL: ${{ vars.VITE_SYNC_URL }}
+          SUPABASE_PROJECT_REF: ${{ vars.SUPABASE_PROJECT_REF }}
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          FLY_APP: ${{ vars.FLY_APP }}
+        run: node scripts/deploy/backend-env.mjs
+
       - name: Build and bundle
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          # Where the app finds its backend (docs/deployment.md). Unset, it
-          # falls back to a local Supabase and sync server.
-          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
-          VITE_SUPABASE_KEY: ${{ vars.VITE_SUPABASE_KEY }}
-          VITE_SYNC_URL: ${{ vars.VITE_SYNC_URL }}
         with:
           projectPath: apps/desktop
           tauriScript: npm run tauri

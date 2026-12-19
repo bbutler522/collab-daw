@@ -74,6 +74,16 @@ mail catcher at http://127.0.0.1:54324.
 | `TURN_URLS` | unset | Comma-separated TURN servers, e.g. `turn:turn.example.com:3478,turns:turn.example.com:5349` |
 | `TURN_SECRET` | unset | coturn's `static-auth-secret`; players get credentials valid for `TURN_TTL_SECONDS` |
 | `TURN_TTL_SECONDS` | `43200` | How long TURN credentials last |
+| `CLOUDFLARE_TURN_KEY_ID`, `CLOUDFLARE_TURN_API_TOKEN` | unset | Use Cloudflare Realtime TURN instead of `TURN_URLS`/`TURN_SECRET`. The server fetches a set of credentials, shares it, and renews it halfway through its life (twice `TURN_TTL_SECONDS`) |
+
+## Checking a configuration
+
+`npm run check` (or `node dist/check.js` in the container) reads the same
+variables and tries each service the way the server will: the Supabase
+signing keys, Postgres as `collab_sync` with the grants it needs, an object
+write, signed download and delete, the `uploads/` lifecycle rule, and a real
+TURN relay allocation over UDP. It exits 1 if anything fails. The deploy
+workflow runs it before every deploy.
 
 For a real deployment, see [docs/deployment.md](../docs/deployment.md).
 

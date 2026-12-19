@@ -25,6 +25,7 @@
 import { createHmac } from "node:crypto";
 import type { Connection } from "@hocuspocus/server";
 import { type Role, canEdit } from "./db.js";
+import type { CloudflareTurn } from "./turn.js";
 
 export interface JamConfig {
   /** STUN servers, e.g. stun:stun.l.google.com:19302. */
@@ -35,6 +36,11 @@ export interface JamConfig {
   turnSecret: string | null;
   /** How long TURN credentials last. */
   turnTtlSeconds: number;
+  /**
+   * Cloudflare Realtime TURN instead of coturn: the TURN key's id and API
+   * token (see turn.ts). Its reply includes Cloudflare's STUN servers.
+   */
+  cloudflareTurn: { keyId: string; apiToken: string } | null;
 }
 
 export interface IceServer {
@@ -71,8 +77,15 @@ export function turnCredentials(secret: string, userId: string, ttlSeconds: numb
   return { username, credential };
 }
 
-export function iceServers(config: JamConfig, userId: string): IceServer[] {
+export function iceServers(config: JamConfig, userId: string, cloudflare?: CloudflareTurn | null): IceServer[] {
   const servers: IceServer[] = [];
+  const relayed = cloudflare?.current();
+  if (relayed) {
+    // Cloudflare's list already has STUN; add any configured ones it lacks.
+    const theirs = new Set(relayed.flatMap((s) => s.urls));
+    const extra = config.stunUrls.filter((u) => !theirs.has(u));
+    return extra.length ? [{ urls: extra }, ...relayed] : relayed;
+  }
   if (config.stunUrls.length) servers.push({ urls: config.stunUrls });
   if (config.turnUrls.length && config.turnSecret) {
     servers.push({ urls: config.turnUrls, ...turnCredentials(config.turnSecret, userId, config.turnTtlSeconds) });
@@ -91,7 +104,10 @@ type Conn = Connection<JamContext>;
 export class JamRooms {
   private rooms = new Map<string, Map<string, Conn>>();
 
-  constructor(private config: JamConfig) {}
+  constructor(
+    private config: JamConfig,
+    private cloudflare: CloudflareTurn | null = null,
+  ) {}
 
   private room(doc: string) {
     let r = this.rooms.get(doc);
@@ -142,7 +158,7 @@ export class JamRooms {
         const peers = [...room.values()].map((c) => this.describe(c)).filter((p): p is JamPeer => !!p);
         for (const other of room.values()) this.send(other, { jam: "peer", peer: self });
         room.set(id, conn);
-        this.send(conn, { jam: "joined", self, peers, iceServers: iceServers(this.config, ctx.user.id) });
+        this.send(conn, { jam: "joined", self, peers, iceServers: iceServers(this.config, ctx.user.id, this.cloudflare) });
         return true;
       }
       case "signal": {

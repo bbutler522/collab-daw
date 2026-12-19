@@ -100,7 +100,7 @@ export function testConfig(dataDir: string, overrides: Partial<Config> = {}): Co
     // Tests trigger re-checks themselves.
     accessRecheckMs: 60_000,
     compactAfter: 100,
-    jam: { stunUrls: ["stun:stun.example.test:3478"], turnUrls: [], turnSecret: null, turnTtlSeconds: 3600 },
+    jam: { stunUrls: ["stun:stun.example.test:3478"], turnUrls: [], turnSecret: null, turnTtlSeconds: 3600, cloudflareTurn: null },
     quiet: true,
     ...overrides,
   };

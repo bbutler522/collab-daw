@@ -143,7 +143,7 @@ describe("jam signaling", () => {
     expect(username).toBe("1700003600:user-1");
     expect(credential).toBe(createHmac("sha1", "s3cret").update(username).digest("base64"));
     const servers = iceServers(
-      { stunUrls: ["stun:a"], turnUrls: ["turn:t:3478", "turns:t:5349"], turnSecret: "s3cret", turnTtlSeconds: 60 },
+      { stunUrls: ["stun:a"], turnUrls: ["turn:t:3478", "turns:t:5349"], turnSecret: "s3cret", turnTtlSeconds: 60, cloudflareTurn: null },
       "user-1",
     );
     expect(servers[0]).toEqual({ urls: ["stun:a"] });

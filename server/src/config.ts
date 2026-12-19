@@ -74,6 +74,9 @@ function list(value: string): string[] {
 }
 
 export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Config {
+  if (!!env.CLOUDFLARE_TURN_KEY_ID !== !!env.CLOUDFLARE_TURN_API_TOKEN) {
+    throw new ConfigError("CLOUDFLARE_TURN_KEY_ID and CLOUDFLARE_TURN_API_TOKEN go together");
+  }
   const s3: S3Config | null = env.S3_BUCKET
     ? {
         bucket: env.S3_BUCKET,
@@ -106,6 +109,10 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Config {
       turnUrls: list(env.TURN_URLS ?? ""),
       turnSecret: env.TURN_SECRET || null,
       turnTtlSeconds: Number(env.TURN_TTL_SECONDS || 12 * 3600),
+      cloudflareTurn:
+        env.CLOUDFLARE_TURN_KEY_ID && env.CLOUDFLARE_TURN_API_TOKEN
+          ? { keyId: env.CLOUDFLARE_TURN_KEY_ID, apiToken: env.CLOUDFLARE_TURN_API_TOKEN }
+          : null,
     },
     quiet: env.QUIET === "1",
   };

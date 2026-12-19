@@ -12,7 +12,8 @@
     "start": "node --env-file-if-exists=.env dist/main.js",
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "check": "tsx --env-file-if-exists=.env src/check.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1194.0",

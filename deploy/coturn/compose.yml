@@ -1,0 +1,22 @@
+# Self-hosted TURN relay for live jamming, if you'd rather not use
+# Cloudflare's (docs/deployment.md, "TURN"). On a small Linux VM with
+# Docker and a public IP:
+#
+#   TURN_SECRET=$(openssl rand -hex 32) TURN_REALM=turn.example.com docker compose up -d
+#
+# Open UDP and TCP 3478 and UDP 49152-49999 in the VM's firewall. Then give
+# the sync server TURN_URLS=turn:turn.example.com:3478?transport=udp,turn:turn.example.com:3478?transport=tcp
+# and the same TURN_SECRET, and run `npm run check` there to confirm it relays.
+services:
+  coturn:
+    image: coturn/coturn:4.7
+    restart: unless-stopped
+    # Relays need the host's real addresses and a wide port range.
+    network_mode: host
+    volumes:
+      - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
+    command:
+      - -c
+      - /etc/coturn/turnserver.conf
+      - --static-auth-secret=${TURN_SECRET:?set TURN_SECRET}
+      - --realm=${TURN_REALM:?set TURN_REALM to the relay's host name}
