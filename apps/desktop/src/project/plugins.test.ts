@@ -127,12 +127,12 @@ describe("plugin slots", () => {
     setFreeze(doc, t, { asset: frozenAsset("f1"), throughInsert: null, hash: "h" });
     const json = docToJSON(doc);
     expect(json.meta.schemaVersion).toBe(SCHEMA_VERSION);
-    expect(SCHEMA_VERSION).toBe(5);
+    expect(SCHEMA_VERSION).toBe(6);
     const again = docToJSON(docFromJSON(JSON.parse(JSON.stringify(json))).doc);
     expect(again.tracks[t]).toEqual(json.tracks[t]);
     // A schema 3 file opens unchanged.
     const v3 = { ...json, meta: { ...json.meta, schemaVersion: 3 } } as ProjectJSON;
-    expect(docToJSON(docFromJSON(v3).doc).meta.schemaVersion).toBe(5);
+    expect(docToJSON(docFromJSON(v3).doc).meta.schemaVersion).toBe(6);
   });
 });
 

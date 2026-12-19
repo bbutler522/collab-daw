@@ -366,6 +366,20 @@ plugin gets the transport (tempo, bar, beat, playing).
   include them) and drops gain lanes, which still apply live. The freeze hash
   includes those lanes.
 
+## Markers and loop range (milestone 10)
+
+- Schema 6. Markers are a top-level `markers` Y.Map (`id -> {tick, name}`,
+  each a nested Y.Map so a rename and a move by two people both land). The
+  loop range is a top-level `loop` Y.Map with `startTick` and `endTick`;
+  two people can race it into an empty range, which every reader treats as
+  no range. Both are part of undo and of versions.
+- Whether playback loops is per person, like arming: `Engine::set_looping`.
+  The engine converts the project's range to frames with the tempo map on
+  every project update and sends `Command::SetLoop` when it changes.
+- The renderer splits the block at the loop end and jumps back, releasing
+  sequenced notes, only when the playhead is before the end (so playing on
+  from past it works). It ignores the loop while recording and in a jam.
+
 ## Deliberately simple so far
 
 | Area | Now | Later |
@@ -377,7 +391,7 @@ plugin gets the transport (tempo, bar, beat, playing).
 | Asset cache | Grows without limit | LRU with a size cap, open projects pinned |
 | Input monitoring | None (monitor through your interface) | Software monitoring through the track's inserts |
 | Input sample rate | Must match the output's | Resample input, or choose one device rate for both |
-| Loop and punch ranges | Punch in/out by hand while playing | Loop recording with takes, punch range |
+| Loop and punch ranges | Loop playback; recording plays through the loop; punch in/out by hand | Loop recording with takes, punch range, crossfade at the loop point |
 | Large takes | Raw take read back once to encode | Encode while recording |
 | Sign-in | Emailed code | Google and Apple through the system browser and `collabdaw://auth` |
 | Roles | Owner, editor, viewer | Commenter; per-track permissions |
@@ -395,5 +409,5 @@ plugin gets the transport (tempo, bar, beat, playing).
 | MIDI | Notes only (no CC, pitch bend or sustain pedal); notes held across the playhead start aren't chased | CC lanes, chase |
 | Automation | Linear segments; plugin params per block; plugin editor gestures don't write; no touch/latch modes | Curves, sample-accurate plugin params, touch and latch |
 | Versions | Full JSON copy each; restore replaces | Diff preview, compaction |
-| Export | Whole song or bars; renders from the range start (notes held into it and earlier reverb tails aren't heard); stereo only; no MP3 | Loop range, mono/multichannel, MP3/AAC, loudness-target normalizing |
+| Export | Whole song, bars or the loop range; renders from the range start (notes held into it and earlier reverb tails aren't heard); stereo only; no MP3 | Mono/multichannel, MP3/AAC, loudness-target normalizing |
 | Instruments | One built-in synth, or a CLAP/VST3 instrument | Multi-timbral instruments |

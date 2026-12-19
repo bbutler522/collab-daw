@@ -1,7 +1,7 @@
 // Choices for exporting audio, and the request the Rust side takes.
 // Mirrors apps/desktop/src-tauri/src/export.rs and crates/daw-engine/src/export.rs.
 import type { TempoMap } from "./tempo";
-import type { Id, ProjectJSON } from "./types";
+import type { Id, LoopRange, ProjectJSON } from "./types";
 
 export type FileFormat = "wav" | "flac";
 export type SampleFormat = "int16" | "int24" | "float32";
@@ -50,7 +50,7 @@ export interface ExportProgress {
 /** What the person picked in the Export panel. Kept on this machine. */
 export interface ExportSettings {
   what: "mix" | "stems" | "both";
-  range: "song" | "bars";
+  range: "song" | "bars" | "loop";
   fromBar: number;
   toBar: number;
   fileFormat: FileFormat;
@@ -92,9 +92,19 @@ export const songEndTick = (project: ProjectJSON) =>
     ...Object.values(project.tracks).flatMap((t) => Object.values(t.clips).map((c) => c.startTick + c.lengthTicks)),
   );
 
-/** The render range for the settings (bars are 1-based, `toBar` exclusive). */
-export function rangeFor(s: Pick<ExportSettings, "range" | "fromBar" | "toBar">, tempo: TempoMap): RangeRequest {
-  if (s.range === "song") return { startTick: 0, endTick: null, tail: true };
+/**
+ * The render range for the settings (bars are 1-based, `toBar` exclusive).
+ * "loop" without a usable loop range falls back to the whole song.
+ */
+export function rangeFor(
+  s: Pick<ExportSettings, "range" | "fromBar" | "toBar">,
+  tempo: TempoMap,
+  loop?: LoopRange,
+): RangeRequest {
+  if (s.range === "loop" && loop && loop.endTick > loop.startTick) {
+    return { startTick: loop.startTick, endTick: loop.endTick, tail: false };
+  }
+  if (s.range !== "bars") return { startTick: 0, endTick: null, tail: true };
   const perBar = tempo.ticksPerBar();
   const from = Math.max(1, Math.floor(s.fromBar));
   const to = Math.max(from + 1, Math.floor(s.toBar));

@@ -4,12 +4,13 @@ A desktop digital audio workstation built for real-time collaboration: several
 people arranging, recording and mixing the same song at once, with every
 machine rendering the audio itself.
 
-**Status: milestone 9.** A timeline that imports, records, arranges and plays
+**Status: milestone 10.** A timeline that imports, records, arranges and plays
 audio and MIDI, a mixer with buses, sends, built-in effects and hosted
 CLAP/VST3 plugins, and named versions, all of which several people can edit
 live. People sign in, own their projects and invite others to edit or just
-listen, and can jam together in real time, export the song as a mix or stems, and automate
-volume, pan, sends and any effect, synth or plugin parameter. See [docs/architecture.md](docs/architecture.md),
+listen, and can jam together in real time, export the song as a mix or stems, automate
+volume, pan, sends and any effect, synth or plugin parameter, and mark
+sections and loop them. See [docs/architecture.md](docs/architecture.md),
 [docs/plugins.md](docs/plugins.md) and [docs/deployment.md](docs/deployment.md).
 Installers for macOS and Windows are built by the Release workflow; see
 [docs/releasing.md](docs/releasing.md).
@@ -171,6 +172,21 @@ Installers for macOS and Windows are built by the Release workflow; see
 - **Bounce to track** renders the mix (or the bars) onto a new muted track. In a
   shared project it uploads like any audio, so everyone gets the same
   reference mix, including collaborators without your plugins.
+
+### Markers and looping
+
+- **M** (or **+ Marker**) adds a marker at the playhead. Markers sit in the
+  strip above the ruler: click one to jump there, drag it to move it,
+  double-click to rename or delete it. **,** and **.** jump to the previous
+  and next marker.
+- Drag in that strip to set the loop range; drag the range to move it, or an
+  edge to resize it, and double-click it to remove it. Double-clicking an
+  empty spot loops the section between the markers around it (or that bar).
+- **L** or the ⟳ button turns looping on. The markers and the range are part
+  of the project, so everyone sees them, but whether playback loops is
+  each person's own choice. Looping pauses while recording (takes play
+  straight through) and in a jam.
+- Export can render just the loop range.
 
 ### Automation
 

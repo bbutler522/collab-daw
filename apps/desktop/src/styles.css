@@ -888,3 +888,87 @@ button.danger { color: var(--danger); }
   accent-color: #a78bfa;
 }
 .slider-row.automated span::after, .param.automated span::after { content: " A"; color: #a78bfa; font-weight: 700; }
+
+/* ------------------------------------------------------ markers and loop */
+
+.corner { display: flex; align-items: flex-end; justify-content: space-between; gap: 8px; }
+.corner .add-marker {
+  padding: 2px 8px;
+  font-size: 11px;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--text);
+}
+.ruler-stack { display: flex; flex-direction: column; }
+.marker-bar {
+  position: relative;
+  background: #0d1320;
+  border-bottom: 1px solid var(--border);
+  cursor: crosshair;
+}
+.loop-band {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  border-radius: 3px;
+  background: rgba(148, 163, 184, 0.22);
+  border: 1px solid rgba(148, 163, 184, 0.45);
+  cursor: grab;
+}
+.loop-band.on { background: rgba(34, 197, 94, 0.3); border-color: #22c55e; }
+.loop-edge { position: absolute; top: 0; bottom: 0; width: 6px; cursor: ew-resize; }
+.loop-edge.left { left: -1px; }
+.loop-edge.right { right: -1px; }
+.marker {
+  position: absolute;
+  top: 2px;
+  height: 17px;
+  max-width: 160px;
+  padding: 1px 6px 0 5px;
+  border-left: 2px solid #fbbf24;
+  border-radius: 0 4px 4px 0;
+  background: #3a2e0b;
+  color: #fde68a;
+  font-size: 11px;
+  line-height: 15px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  user-select: none;
+  z-index: 1;
+}
+.marker.dragging { opacity: 0.8; cursor: grabbing; }
+.marker-edit {
+  position: absolute;
+  top: 1px;
+  display: flex;
+  gap: 2px;
+  z-index: 2;
+}
+.marker-edit input {
+  width: 130px;
+  height: 19px;
+  padding: 0 4px;
+  font-size: 11px;
+  background: var(--panel-2);
+  border: 1px solid #fbbf24;
+  border-radius: 3px;
+}
+.marker-edit button { height: 19px; padding: 0 5px; font-size: 10px; }
+.marker-line {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-left: 1px dashed rgba(251, 191, 36, 0.35);
+}
+.loop-shade {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: rgba(34, 197, 94, 0.06);
+  border-left: 1px solid rgba(34, 197, 94, 0.5);
+  border-right: 1px solid rgba(34, 197, 94, 0.5);
+}
+.toggle.loop { font-size: 15px; width: 30px; height: 28px; }
+.toggle.loop.on { background: #14532d; border-color: #22c55e; color: #bbf7d0; }

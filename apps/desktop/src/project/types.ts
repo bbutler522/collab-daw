@@ -12,7 +12,7 @@ export const TICKS_PER_QUARTER = 960;
  *    (`Track.freeze`). Also optional fields only.
  * 5: automation (`Track.automation`, `Master.automation`). Optional.
  */
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 export type Id = string;
 
@@ -183,12 +183,27 @@ export interface Asset {
   peaksKey?: string;
 }
 
+/** A named position on the timeline. */
+export interface Marker {
+  tick: number;
+  name: string;
+}
+
+/** The shared loop range, in ticks. Whether playback loops is each person's choice. */
+export interface LoopRange {
+  startTick: number;
+  endTick: number;
+}
+
 export interface ProjectJSON {
   meta: Meta;
   tempoMap: TempoPoint[];
   tracks: Record<Id, Track>;
   assets: Record<Id, Asset>;
   master: Master;
+  /** Added in schema 6. */
+  markers?: Record<Id, Marker>;
+  loop?: LoopRange;
 }
 
 /** A named snapshot of the project, stored in the document itself. */

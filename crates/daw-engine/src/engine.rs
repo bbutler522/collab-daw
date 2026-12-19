@@ -67,6 +67,10 @@ pub struct Engine {
     /// Tracks the last compile played from their frozen render.
     frozen: Vec<String>,
     jam: JamIo,
+    /// Whether this person has looping on (the range is in the project).
+    looping: bool,
+    /// The loop range last sent to the audio thread, in frames.
+    loop_sent: Option<(u64, u64)>,
 }
 
 impl Engine {
@@ -120,6 +124,8 @@ impl Engine {
             plugins: PluginManager::new(sample_rate),
             frozen: Vec::new(),
             jam,
+            looping: false,
+            loop_sent: None,
         };
         (engine, renderer)
     }
@@ -192,7 +198,39 @@ impl Engine {
             .map(String::from)
             .collect();
         self.project = Some(project.clone());
-        self.send(Command::SetArrangement(Box::new(arrangement)))
+        self.send(Command::SetArrangement(Box::new(arrangement)))?;
+        self.sync_loop()
+    }
+
+    /// Turns looping over the project's loop range on or off.
+    pub fn set_looping(&mut self, on: bool) -> Result<(), EngineError> {
+        self.looping = on;
+        self.sync_loop()
+    }
+
+    /// The loop range in frames, if looping is on and the range is valid.
+    pub fn loop_frames(&self) -> Option<(u64, u64)> {
+        if !self.looping {
+            return None;
+        }
+        let project = self.project.as_ref()?;
+        let range = project.loop_range.and_then(daw_model::LoopRange::valid)?;
+        let tempo = project.tempo();
+        let rate = f64::from(self.sample_rate);
+        let frame = |tick| (tempo.tick_to_seconds(tick) * rate).round() as u64;
+        let (start, end) = (frame(range.start_tick), frame(range.end_tick));
+        (end > start).then_some((start, end))
+    }
+
+    /// Sends the loop range when it changed (the range, the tempo or the
+    /// switch).
+    fn sync_loop(&mut self) -> Result<(), EngineError> {
+        let frames = self.loop_frames();
+        if frames == self.loop_sent {
+            return Ok(());
+        }
+        self.loop_sent = frames;
+        self.send(Command::SetLoop(frames))
     }
 
     /// Hands a compiled arrangement straight to the audio thread (offline

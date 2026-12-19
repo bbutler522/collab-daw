@@ -35,7 +35,9 @@ pub type Id = String;
 /// 4: third-party plugins (`plugin` and `stateKey` on inserts and
 /// instruments) and frozen renders (`Track::freeze`). Also optional.
 /// 5: automation (`Track::automation`, `Master::automation`). Optional.
-pub const SCHEMA_VERSION: u32 = 5;
+/// 6: markers and the loop range (`Project::markers`, `Project::loop_range`).
+/// Optional.
+pub const SCHEMA_VERSION: u32 = 6;
 pub const TICKS_PER_QUARTER: u32 = 960;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -49,6 +51,36 @@ pub struct Project {
     pub assets: BTreeMap<Id, Asset>,
     #[serde(default)]
     pub master: Master,
+    /// Named positions on the timeline, by id.
+    #[serde(default)]
+    pub markers: BTreeMap<Id, Marker>,
+    /// The shared loop range. Whether playback loops is each person's choice.
+    #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
+    pub loop_range: Option<LoopRange>,
+}
+
+/// A named position on the timeline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Marker {
+    pub tick: i64,
+    #[serde(default)]
+    pub name: String,
+}
+
+/// A range of ticks to loop (or export). Valid when `end_tick > start_tick`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoopRange {
+    pub start_tick: i64,
+    pub end_tick: i64,
+}
+
+impl LoopRange {
+    /// The range, if it is a usable one.
+    pub fn valid(self) -> Option<Self> {
+        (self.end_tick > self.start_tick && self.start_tick >= 0).then_some(self)
+    }
 }
 
 /// The master bus: everything ends up here.
@@ -343,6 +375,8 @@ impl Project {
             tracks: BTreeMap::new(),
             assets: BTreeMap::new(),
             master: Master::default(),
+            markers: BTreeMap::new(),
+            loop_range: None,
         }
     }
 
@@ -478,6 +512,26 @@ mod tests {
 
         let round: Project = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
         assert_eq!(round, p);
+    }
+
+    #[test]
+    fn parses_markers_and_loop() {
+        let json = r#"{
+            "meta": { "name": "Song", "ticksPerQuarter": 960, "schemaVersion": 6 },
+            "tempoMap": [ { "tick": 0, "bpm": 120, "timeSig": [4, 4] } ],
+            "markers": { "m1": { "tick": 7680, "name": "Chorus" } },
+            "loop": { "startTick": 3840, "endTick": 7680 }
+        }"#;
+        let p: Project = serde_json::from_str(json).unwrap();
+        assert_eq!(p.markers["m1"].name, "Chorus");
+        let range = p.loop_range.and_then(LoopRange::valid).unwrap();
+        assert_eq!((range.start_tick, range.end_tick), (3840, 7680));
+        let backwards = LoopRange {
+            start_tick: 10,
+            end_tick: 10,
+        };
+        assert_eq!(backwards.valid(), None);
+        assert_eq!(Project::new("x").loop_range, None);
     }
 
     #[test]

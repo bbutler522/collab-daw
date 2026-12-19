@@ -20,6 +20,8 @@
 //   masterInserts: Y.Map       the master's effects (top level, so two
 //                              people adding the first one can't clash)
 //   masterAutomation: Y.Map    the master's automation points
+//   markers: Y.Map<id, Y.Map>  { tick, name }
+//   loop: Y.Map                startTick, endTick (absent: no range)
 //   versions: Y.Map<id, Version>  saved snapshots; not part of undo
 
 import * as Y from "yjs";
@@ -28,6 +30,8 @@ import {
   type AutomationPoint,
   type Clip,
   type Freeze,
+  type LoopRange,
+  type Marker,
   type Id,
   type Insert,
   type Note,
@@ -74,6 +78,25 @@ const master = (doc: Y.Doc) => doc.getMap<unknown>("master");
 const masterInserts = (doc: Y.Doc) => doc.getMap<Y.Map<unknown>>("masterInserts");
 const masterAutomation = (doc: Y.Doc) => doc.getMap<Y.Map<unknown>>("masterAutomation");
 const versions = (doc: Y.Doc) => doc.getMap<Version>("versions");
+const markers = (doc: Y.Doc) => doc.getMap<Y.Map<unknown>>("markers");
+const loopRange = (doc: Y.Doc) => doc.getMap<number>("loop");
+
+function loopJSON(doc: Y.Doc): LoopRange | undefined {
+  const start = loopRange(doc).get("startTick");
+  const end = loopRange(doc).get("endTick");
+  return typeof start === "number" && typeof end === "number" ? { startTick: start, endTick: end } : undefined;
+}
+
+function writeLoop(doc: Y.Doc, range: LoopRange | undefined) {
+  const m = loopRange(doc);
+  if (!range) {
+    m.delete("startTick");
+    m.delete("endTick");
+    return;
+  }
+  if (m.get("startTick") !== range.startTick) m.set("startTick", range.startTick);
+  if (m.get("endTick") !== range.endTick) m.set("endTick", range.endTick);
+}
 
 function trackMap(doc: Y.Doc, trackId: Id): Y.Map<unknown> {
   const t = tracks(doc).get(trackId);
@@ -199,6 +222,8 @@ export function docToJSON(doc: Y.Doc): ProjectJSON {
       inserts: masterInserts(doc).toJSON() as Record<Id, Insert>,
       automation: masterAutomation(doc).toJSON() as Record<Id, AutomationPoint>,
     },
+    markers: markers(doc).toJSON() as Record<Id, Marker>,
+    ...(loopJSON(doc) ? { loop: loopJSON(doc) } : {}),
   };
 }
 
@@ -254,13 +279,15 @@ export function docFromJSON(saved: ProjectJSON, savedVersions: Record<Id, Versio
     master(doc).set("volumeDb", json.master.volumeDb);
     for (const [id, ins] of Object.entries(json.master.inserts)) masterInserts(doc).set(id, toYMap(ins));
     for (const [id, pt] of Object.entries(json.master.automation ?? {})) masterAutomation(doc).set(id, toYMap(pt));
+    for (const [id, m] of Object.entries(json.markers ?? {})) markers(doc).set(id, toYMap(m));
+    writeLoop(doc, json.loop);
     for (const [id, v] of Object.entries(savedVersions)) versions(doc).set(id, v);
   });
   return { doc, legacyPaths };
 }
 
 export function createUndoManager(doc: Y.Doc): Y.UndoManager {
-  return new Y.UndoManager([meta(doc), tempoMap(doc), tracks(doc), assets(doc), master(doc), masterInserts(doc), masterAutomation(doc)], {
+  return new Y.UndoManager([meta(doc), tempoMap(doc), tracks(doc), assets(doc), master(doc), masterInserts(doc), masterAutomation(doc), markers(doc), loopRange(doc)], {
     trackedOrigins: new Set([LOCAL_ORIGIN]),
     captureTimeout: 300,
   });
@@ -800,12 +827,57 @@ export function restoreVersion(doc: Y.Doc, id: Id, author: string): boolean {
     const ma = masterAutomation(doc);
     for (const pid of [...ma.keys()]) ma.delete(pid);
     for (const [pid, pt] of Object.entries(json.master.automation ?? {})) ma.set(pid, toYMap(pt));
+    const mk = markers(doc);
+    for (const mid of [...mk.keys()]) mk.delete(mid);
+    for (const [mid, m] of Object.entries(json.markers ?? {})) mk.set(mid, toYMap(m));
+    writeLoop(doc, json.loop);
   });
   return true;
 }
 
 /** All saved versions, for writing the project file. */
 export const versionsJSON = (doc: Y.Doc) => versions(doc).toJSON() as Record<Id, Version>;
+
+// ---------------------------------------------------- markers and loop
+
+export function addMarker(doc: Y.Doc, tick: number, name: string): Id {
+  return edit(doc, () => {
+    const id = newId();
+    markers(doc).set(id, toYMap({ tick: Math.max(0, Math.round(tick)), name }));
+    return id;
+  });
+}
+
+export function updateMarker(doc: Y.Doc, id: Id, patch: Partial<Marker>) {
+  edit(doc, () => {
+    const m = markers(doc).get(id);
+    if (!m) return;
+    if (patch.tick !== undefined) {
+      const tick = Math.max(0, Math.round(patch.tick));
+      if (m.get("tick") !== tick) m.set("tick", tick);
+    }
+    if (patch.name !== undefined && m.get("name") !== patch.name) m.set("name", patch.name);
+  });
+}
+
+export function removeMarker(doc: Y.Doc, id: Id) {
+  edit(doc, () => {
+    markers(doc).delete(id);
+  });
+}
+
+/** Sets the shared loop range (ordered and clamped), or removes it with `null`. */
+export function setLoopRange(doc: Y.Doc, startTick: number | null, endTick?: number) {
+  edit(doc, () => {
+    if (startTick === null || endTick === undefined) {
+      writeLoop(doc, undefined);
+      return;
+    }
+    const a = Math.max(0, Math.round(Math.min(startTick, endTick)));
+    const b = Math.max(0, Math.round(Math.max(startTick, endTick)));
+    writeLoop(doc, b > a ? { startTick: a, endTick: b } : undefined);
+  });
+}
 
 // ------------------------------------------------------------------ clips
 

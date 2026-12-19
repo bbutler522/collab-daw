@@ -51,6 +51,12 @@ describe("export choices", () => {
       endTick: 4 * 3840,
       tail: false,
     });
+    expect(rangeFor({ range: "loop", fromBar: 1, toBar: 2 }, tempo, { startTick: 960, endTick: 4800 })).toEqual({
+      startTick: 960,
+      endTick: 4800,
+      tail: false,
+    });
+    expect(rangeFor({ range: "loop", fromBar: 1, toBar: 2 }, tempo).endTick).toBeNull();
     // An empty range becomes one bar.
     expect(rangeFor({ range: "bars", fromBar: 5, toBar: 2 }, tempo).endTick).toBe(5 * 3840);
   });

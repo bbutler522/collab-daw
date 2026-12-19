@@ -223,6 +223,8 @@ export interface EngineBridge extends JamNative {
   /** Opens an input; null closes it. */
   setInputDevice(id: string | null): Promise<InputStatus | null>;
   setMetronome(enabled: boolean, volume: number): Promise<void>;
+  /** Loops playback over the project's loop range (or stops looping). */
+  setLooping(on: boolean): Promise<void>;
   /**
    * Records audio onto `targets` and live MIDI onto the instrument tracks
    * in `midiTargets`, from the playhead, after a count-in if stopped.
@@ -298,6 +300,7 @@ const tauriBridge: EngineBridge = {
   listInputDevices: () => invoke("list_input_devices"),
   setInputDevice: (id) => invoke("set_input_device", { id }),
   setMetronome: (enabled, volume) => invoke("set_metronome", { enabled, volume }),
+  setLooping: (on) => invoke("set_looping", { on }),
   startRecording: (targets, midiTargets, countInBars, offsetMs) =>
     invoke("start_recording", { targets, midiTargets, countInBars, offsetMs }),
   stopRecording: (pause) => invoke("stop_recording", { pause }),
@@ -361,6 +364,7 @@ function browserBridge(): EngineBridge {
     listInputDevices: async () => [],
     setInputDevice: unavailable,
     setMetronome: async () => {},
+    setLooping: async () => {},
     startRecording: unavailable,
     stopRecording: async () => ({ audio: [], midi: [] }),
     listMidiInputs: async () => [],

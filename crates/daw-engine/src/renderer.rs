@@ -46,6 +46,9 @@ pub enum Command {
     /// Start playing from a position at an exact device frame (jamming:
     /// everyone starts together).
     PlayAt(ScheduledStart),
+    /// Loop playback between two frames (start, end), or stop looping.
+    /// Ignored while recording or jamming.
+    SetLoop(Option<(u64, u64)>),
 }
 
 /// The renderer's ends of the jam hand-offs (see [`crate::jam_io`]).
@@ -269,6 +272,8 @@ pub struct Renderer {
     device_frame: u64,
     /// A jam start waiting for its device frame.
     pending_start: Option<ScheduledStart>,
+    /// Loop range in frames (start < end).
+    loop_range: Option<(u64, u64)>,
     /// The live track's output this block (what this player sends).
     live_l: Vec<f32>,
     live_r: Vec<f32>,
@@ -309,6 +314,7 @@ impl Renderer {
             jam,
             device_frame: 0,
             pending_start: None,
+            loop_range: None,
             live_l: vec![0.0; MAX_BLOCK],
             live_r: vec![0.0; MAX_BLOCK],
             remote_l: vec![0.0; MAX_BLOCK],
@@ -380,6 +386,9 @@ impl Renderer {
                     if !self.recording {
                         self.pending_start = Some(start);
                     }
+                }
+                Command::SetLoop(range) => {
+                    self.loop_range = range.filter(|(s, e)| e > s);
                 }
             }
             self.shared.processed.fetch_add(1, Ordering::Release);
@@ -522,6 +531,15 @@ impl Renderer {
                 continue;
             }
 
+            // Looping: render up to the loop end, then jump back. Only when
+            // the playhead is before the end, so playing on from past it works.
+            let loop_end = self
+                .loop_range
+                .filter(|&(_, end)| !self.recording && !jam && self.position < end);
+            if let Some((_, end)) = loop_end {
+                frames = frames.min((end - self.position) as usize);
+            }
+            let chunk = &mut out[done * channels..(done + frames) * channels];
             self.render_block(chunk, channels, frames, true, jam);
             if self.metronome.enabled {
                 self.metronome
@@ -534,6 +552,12 @@ impl Renderer {
             self.mix_jam(jam, chunk, channels, frames);
             self.position += frames as u64;
             done += frames;
+            if let Some((start, end)) = loop_end {
+                if self.position >= end {
+                    self.position = start;
+                    self.release_sequenced_notes();
+                }
+            }
         }
         self.publish(peak_l, peak_r);
     }
@@ -1165,5 +1189,65 @@ mod tests {
         assert_eq!(marks.start_frame, 50);
         assert!(marks.stop_frame >= 100);
         assert!(engine.transport().playing, "punching out keeps playing");
+    }
+
+    #[test]
+    fn loops_between_the_range_when_looping_is_on() {
+        let mut p = project_with_clip(0, 1920, 0);
+        // Ticks 480..960 at 120 bpm and 1 kHz: frames 250..500.
+        p.loop_range = Some(daw_model::LoopRange {
+            start_tick: 480,
+            end_tick: 960,
+        });
+        let (mut engine, mut r) = engine_with(&p);
+        engine.seek_frames(495).unwrap();
+        engine.play().unwrap();
+        let mut out = vec![0.0; 10];
+        r.process(&mut out, 1);
+        assert_eq!(
+            out,
+            [495., 496., 497., 498., 499., 500., 501., 502., 503., 504.]
+        );
+
+        engine.set_looping(true).unwrap();
+        engine.seek_frames(495).unwrap();
+        r.process(&mut out, 1);
+        assert_eq!(
+            out,
+            [495., 496., 497., 498., 499., 250., 251., 252., 253., 254.]
+        );
+        assert_eq!(engine.transport().frame, 255);
+
+        // Past the end it plays on.
+        engine.seek_frames(600).unwrap();
+        r.process(&mut out, 1);
+        assert_eq!(out[0], 600.0);
+
+        // A tempo change moves the range with the music.
+        p.tempo_map[0].bpm = 60.0;
+        engine.set_project(&p).unwrap();
+        assert_eq!(engine.loop_frames(), Some((500, 1000)));
+
+        engine.set_looping(false).unwrap();
+        assert_eq!(engine.loop_frames(), None);
+    }
+
+    #[test]
+    fn recording_plays_through_the_loop_end() {
+        let mut p = project_with_clip(0, 1920, 0);
+        p.loop_range = Some(daw_model::LoopRange {
+            start_tick: 0,
+            end_tick: 96,
+        });
+        let (mut engine, mut r) = engine_with(&p);
+        engine.set_looping(true).unwrap();
+        engine.record(None).unwrap();
+        let mut out = vec![0.0; 100];
+        r.process(&mut out, 1);
+        assert_eq!(
+            engine.transport().frame,
+            100,
+            "no jump back while recording"
+        );
     }
 }

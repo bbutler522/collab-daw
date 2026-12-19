@@ -70,6 +70,7 @@ pub fn run() {
             commands::list_input_devices,
             commands::set_input_device,
             commands::set_metronome,
+            commands::set_looping,
             commands::start_recording,
             commands::stop_recording,
             commands::list_midi_inputs,

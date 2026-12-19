@@ -26,6 +26,8 @@ import {
   usedLanes,
 } from "../project/automation";
 import { AutomationLane, LANE_HEIGHT } from "./AutomationLane";
+import { MarkerBar } from "./MarkerBar";
+import { sortedMarkers, validLoop } from "../project/markers";
 import { type ArmControl, TrackHeader } from "./TrackHeader";
 import { Waveform } from "./Waveform";
 
@@ -80,6 +82,10 @@ interface Props {
   writeLanes: Set<string>;
   onWriteLane(owner: AutomationOwner, lane: string, on: boolean): void;
   readOnly: boolean;
+  /** Whether this person's playback loops over the loop range. */
+  looping: boolean;
+  /** Adds a marker at the playhead. */
+  onAddMarker(): void;
 }
 
 type DragMode = "move" | "trim-start" | "trim-end";
@@ -123,6 +129,8 @@ export function Timeline(props: Props) {
   // Content is at least a few bars past the last clip, and fills the window.
   const endTick = Math.max(
     ...tracks.flatMap(([, t]) => Object.values(t.clips).map((c) => c.startTick + c.lengthTicks)),
+    ...Object.values(project.markers ?? {}).map((m) => m.tick),
+    project.loop?.endTick ?? 0,
     0,
   );
   const contentTicks = endTick + tempo.ticksPerBar() * 16;
@@ -454,6 +462,8 @@ export function Timeline(props: Props) {
     );
   }
 
+  const loop = validLoop(project);
+
   // Where each track's row starts, for collaborators' pointers.
   const rowTops = new Map<Id, number>();
   {
@@ -467,14 +477,35 @@ export function Timeline(props: Props) {
   return (
     <div className="timeline" ref={scrollRef}>
       <div className="timeline-inner" style={{ width: contentWidth + HEADER_WIDTH }}>
-        <div className="ruler-row" style={{ height: RULER_HEIGHT }}>
-          <div className="corner">Tracks</div>
-          <div
-            className="ruler"
-            style={{ width: contentWidth }}
-            onPointerDown={(e) => seekFromEvent(e, e.currentTarget)}
-          >
-            {marks}
+        <div className="ruler-row">
+          <div className="corner">
+            <span>Tracks</span>
+            {!props.readOnly && (
+              <button className="add-marker" onClick={props.onAddMarker} title="Add a marker at the playhead (M)">
+                + Marker
+              </button>
+            )}
+          </div>
+          <div className="ruler-stack" style={{ width: contentWidth }}>
+            <MarkerBar
+              doc={doc}
+              project={project}
+              view={view}
+              tempo={tempo}
+              grid={grid}
+              snapEnabled={props.snapEnabled}
+              width={contentWidth}
+              looping={props.looping}
+              onSeekTick={(tick) => props.onSeek(tempo.tickToSeconds(tick))}
+              readOnly={props.readOnly}
+            />
+            <div
+              className="ruler"
+              style={{ width: contentWidth, height: RULER_HEIGHT }}
+              onPointerDown={(e) => seekFromEvent(e, e.currentTarget)}
+            >
+              {marks}
+            </div>
           </div>
         </div>
 
@@ -596,6 +627,18 @@ export function Timeline(props: Props) {
           </div>
 
           <div className="playhead-layer" style={{ width: contentWidth }}>
+            {loop && props.looping && (
+              <div
+                className="loop-shade"
+                style={{
+                  left: tickToPx(view, loop.startTick),
+                  width: tickToPx(view, loop.endTick - loop.startTick),
+                }}
+              />
+            )}
+            {sortedMarkers(project).map(([id, m]) => (
+              <div key={id} className="marker-line" style={{ left: tickToPx(view, m.tick) }} />
+            ))}
             {props.peers
               .filter((p) => p.playhead)
               .map((p) => (
