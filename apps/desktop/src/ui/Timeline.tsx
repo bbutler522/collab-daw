@@ -2,9 +2,9 @@ import { useEffect, useRef, useState } from "react";
 import type * as Y from "yjs";
 import type { AssetStatus } from "../collab/useAssetSync";
 import { type Peer, peerPlayheadTick } from "../collab/presence";
-import { moveClip, updateClip } from "../project/doc";
+import { addMidiClip, moveClip, updateClip } from "../project/doc";
 import type { TempoMap } from "../project/tempo";
-import type { Clip, Id, Peaks, ProjectJSON, Track } from "../project/types";
+import type { Clip, Id, Peaks, ProjectJSON, Track, TrackKind } from "../project/types";
 import { assetSeconds } from "../project/types";
 import {
   HEADER_WIDTH,
@@ -47,7 +47,12 @@ interface Props {
   selection: Selection | null;
   onSelect(sel: Selection | null): void;
   onSeek(seconds: number): void;
-  onAddTrack(): void;
+  onAddTrack(kind: TrackKind): void;
+  /** Opens a MIDI clip in the piano roll. */
+  onOpenClip(sel: Selection): void;
+  /** The track live MIDI and the mixer focus on. */
+  focusedTrack: Id | null;
+  onFocusTrack(trackId: Id): void;
   /** This person's arm control for a track (absent outside the desktop app). */
   armFor?(trackId: Id): ArmControl | undefined;
   /** Other people who armed each track. */
@@ -133,6 +138,7 @@ export function Timeline(props: Props) {
   // ------------------------------------------------------------ dragging
 
   function sourceTicks(clip: Clip): number {
+    if (clip.source.kind !== "audio") return Infinity;
     const asset = project.assets[clip.source.assetId];
     if (!asset) return Infinity;
     return assetSeconds(asset) / tempo.secondsPerTickAt(clip.startTick);
@@ -231,6 +237,14 @@ export function Timeline(props: Props) {
     }
   }
 
+  /** "2 inputs" for a bus. */
+  function busInputs(busId: Id): string {
+    const n = Object.values(project.tracks).filter(
+      (t) => t.output === busId || Object.values(t.sends ?? {}).some((s) => s.target === busId),
+    ).length;
+    return n === 0 ? "nothing routed here yet" : `${n} input${n === 1 ? "" : "s"}`;
+  }
+
   // ------------------------------------------------------------- seeking
 
   function seekFromEvent(e: React.PointerEvent, el: HTMLElement) {
@@ -241,9 +255,67 @@ export function Timeline(props: Props) {
 
   // -------------------------------------------------------------- render
 
-  function renderClip(trackId: Id, track: Track, clipId: Id, stored: Clip) {
+  function renderMidiClip(trackId: Id, track: Track, clipId: Id, stored: Clip) {
     const dragging = drag?.clipId === clipId;
     const clip = dragging ? drag.preview : stored;
+    if (clip.source.kind !== "midi") return null;
+    const x = tickToPx(view, clip.startTick);
+    const w = Math.max(2, tickToPx(view, clip.lengthTicks));
+    const selected = props.selection?.clipId === clipId;
+    const selectedBy = props.peers.find((p) => p.selection?.clipId === clipId);
+    const notes = Object.values(clip.source.notes).filter(
+      (n) => n.startTick + n.lengthTicks > clip.offsetTicks && n.startTick < clip.offsetTicks + clip.lengthTicks,
+    );
+    const pitches = notes.map((n) => n.pitch);
+    const lo = Math.min(...pitches, 60) - 2;
+    const hi = Math.max(...pitches, 72) + 2;
+    const h = TRACK_HEIGHT - 26;
+    const rowH = h / (hi - lo + 1);
+    return (
+      <div
+        key={clipId}
+        className={`clip midi${selected ? " selected" : ""}${dragging ? " dragging" : ""}${selectedBy ? " peer-selected" : ""}`}
+        style={{
+          left: x,
+          width: w,
+          ["--track-color" as string]: track.color,
+          ...(selectedBy ? { ["--peer-color" as string]: selectedBy.user.color } : {}),
+        }}
+        onPointerDown={(e) => beginDrag(e, trackId, clipId, stored)}
+        onDoubleClick={(e) => {
+          e.stopPropagation();
+          props.onOpenClip({ trackId, clipId });
+        }}
+        title="Double-click to edit notes"
+      >
+        <div className="clip-label">
+          {notes.length === 0 ? "Empty MIDI clip" : `${notes.length} note${notes.length === 1 ? "" : "s"}`}
+        </div>
+        {selectedBy && <div className="peer-select-tag">{selectedBy.user.name}</div>}
+        <svg className="midi-notes" width={w} height={h} aria-hidden="true">
+          {notes.map((n, i) => (
+            <rect
+              key={i}
+              x={tickToPx(view, n.startTick - clip.offsetTicks)}
+              y={(hi - n.pitch) * rowH}
+              width={Math.max(1.5, tickToPx(view, n.lengthTicks))}
+              height={Math.max(1.5, rowH - 0.5)}
+              rx={1}
+              fill={track.color}
+            />
+          ))}
+        </svg>
+        <div className="trim-handle left" />
+        <div className="trim-handle right" />
+      </div>
+    );
+  }
+
+  function renderClip(trackId: Id, track: Track, clipId: Id, stored: Clip) {
+    if (stored.source.kind === "midi") return renderMidiClip(trackId, track, clipId, stored);
+    const dragging = drag?.clipId === clipId;
+    const clip = dragging ? drag.preview : stored;
+    if (clip.source.kind !== "audio") return null;
     const asset = project.assets[clip.source.assetId];
     const x = tickToPx(view, clip.startTick);
     const w = Math.max(2, tickToPx(view, clip.lengthTicks));
@@ -345,21 +417,42 @@ export function Timeline(props: Props) {
                 doc={doc}
                 trackId={trackId}
                 track={track}
-                arm={props.armFor?.(trackId)}
+                arm={track.kind === "bus" ? undefined : props.armFor?.(trackId)}
                 armedBy={props.armedBy?.get(trackId)}
+                focused={props.focusedTrack === trackId}
+                onFocus={() => props.onFocusTrack(trackId)}
               />
               <div
-                className={`lane${drag && drag.targetTrack === trackId && drag.mode === "move" ? " drop-target" : ""}`}
-                data-lane-track={trackId}
+                className={`lane${track.kind === "bus" ? " bus" : ""}${drag && drag.targetTrack === trackId && drag.mode === "move" ? " drop-target" : ""}`}
+                data-lane-track={track.kind === "bus" ? undefined : trackId}
                 style={{
                   width: contentWidth,
                   backgroundSize: `${gridPx}px 100%, ${barGridPx}px 100%`,
                 }}
                 onPointerDown={(e) => {
                   props.onSelect(null);
+                  props.onFocusTrack(trackId);
                   seekFromEvent(e, e.currentTarget);
                 }}
+                onDoubleClick={(e) => {
+                  if (track.kind !== "instrument") return;
+                  // A one-bar MIDI clip where the bar starts.
+                  const x = e.clientX - e.currentTarget.getBoundingClientRect().left;
+                  const bar = tempo.ticksPerBar();
+                  const start = Math.max(0, Math.floor(pxToTick(view, x) / bar) * bar);
+                  const clipId = addMidiClip(doc, trackId, start, bar);
+                  props.onSelect({ trackId, clipId });
+                  props.onOpenClip({ trackId, clipId });
+                }}
               >
+                {track.kind === "bus" && (
+                  <div className="bus-hint">
+                    Bus · {busInputs(trackId)} · open the mixer to add effects
+                  </div>
+                )}
+                {track.kind === "instrument" && Object.keys(track.clips).length === 0 && (
+                  <div className="bus-hint">Double-click to add a MIDI clip, or arm and record</div>
+                )}
                 {Object.entries(track.clips)
                   .filter(([id]) => !(drag?.clipId === id && drag.targetTrack !== trackId))
                   .map(([clipId, clip]) => renderClip(trackId, track, clipId, clip))}
@@ -386,7 +479,16 @@ export function Timeline(props: Props) {
 
           <div className="track-row add-row">
             <div className="track-header add-track">
-              <button onClick={props.onAddTrack}>+ Add track</button>
+              <span>Add</span>
+              <button onClick={() => props.onAddTrack("audio")} title="Add an audio track">
+                + Audio
+              </button>
+              <button onClick={() => props.onAddTrack("instrument")} title="Add an instrument track with the built-in synth">
+                + Instrument
+              </button>
+              <button onClick={() => props.onAddTrack("bus")} title="Add a bus for groups and shared effects">
+                + Bus
+              </button>
             </div>
             <div className="lane empty" style={{ width: contentWidth }}>
               {tracks.length === 0 && (

@@ -1,0 +1,290 @@
+//! End-to-end tests of the mix graph: buses, sends, inserts, the master,
+//! MIDI clips and live MIDI, run through the real renderer.
+
+use crate::arrangement::tests::{project_with_clip, ramp_assets};
+use crate::arrangement::{Arrangement, RtKind};
+use crate::{Engine, MidiEvent, Renderer};
+use daw_model::{Clip, ClipSource, Insert, Instrument, Note, Project, Track, TrackKind, TrackSend};
+use std::collections::BTreeMap;
+
+fn bus(name: &str, order: f64) -> Track {
+    Track {
+        name: name.into(),
+        kind: TrackKind::Bus,
+        color: "#fff".into(),
+        order,
+        volume_db: 0.0,
+        pan: 0.0,
+        mute: false,
+        solo: false,
+        clips: Default::default(),
+        output: None,
+        sends: Default::default(),
+        inserts: Default::default(),
+        instrument: None,
+    }
+}
+
+fn instrument_track(notes: &[(f32, i64, i64)]) -> Track {
+    let notes = notes
+        .iter()
+        .enumerate()
+        .map(|(i, &(pitch, start_tick, length_ticks))| {
+            (
+                format!("n{i}"),
+                Note {
+                    pitch,
+                    start_tick,
+                    length_ticks,
+                    velocity: 100.0,
+                },
+            )
+        })
+        .collect();
+    let mut t = bus("Keys", 5.0);
+    t.kind = TrackKind::Instrument;
+    t.instrument = Some(Instrument {
+        kind: "synth".into(),
+        params: BTreeMap::new(),
+    });
+    t.clips.insert(
+        "m".into(),
+        Clip {
+            start_tick: 0,
+            length_ticks: 3840,
+            offset_ticks: 0,
+            gain_db: 0.0,
+            source: ClipSource::Midi { notes },
+        },
+    );
+    t
+}
+
+fn engine_with(project: &Project, rate: u32) -> (Engine, Renderer) {
+    let (mut engine, renderer) = Engine::new(rate);
+    for (id, audio) in ramp_assets(1000, 1000) {
+        engine.insert_asset(id, audio);
+    }
+    engine.set_project(project).unwrap();
+    (engine, renderer)
+}
+
+fn render(r: &mut Renderer, frames: usize) -> Vec<f32> {
+    let mut out = vec![0.0; frames * 2];
+    r.process(&mut out, 2);
+    out
+}
+
+#[test]
+fn tracks_route_through_buses_and_sends() {
+    let mut p = project_with_clip(0, 1920, 0);
+    let mut b = bus("Drums bus", 2.0);
+    b.volume_db = -6.0206; // halves
+    p.tracks.insert("b".into(), b);
+    p.tracks.insert("fx".into(), bus("FX", 3.0));
+    let t = p.tracks.get_mut("t").unwrap();
+    t.output = Some("b".into());
+    t.sends.insert(
+        "s".into(),
+        TrackSend {
+            target: "fx".into(),
+            level_db: 0.0,
+            pre_fader: false,
+        },
+    );
+    let (mut engine, mut r) = engine_with(&p, 1000);
+    engine.seek_frames(100).unwrap();
+    engine.play().unwrap();
+    let out = render(&mut r, 1);
+    // Source frame 100: 50 through the halved bus + 100 through the send.
+    assert!((out[0] - 150.0).abs() < 0.01, "{}", out[0]);
+
+    // A pre-fader send ignores the track fader.
+    let t = p.tracks.get_mut("t").unwrap();
+    t.volume_db = -200.0;
+    t.sends.get_mut("s").unwrap().pre_fader = true;
+    engine.set_project(&p).unwrap();
+    let out = render(&mut r, 1);
+    assert!((out[0] - 101.0).abs() < 0.01, "{}", out[0]);
+}
+
+#[test]
+fn bus_cycles_are_broken_not_looped() {
+    let mut p = project_with_clip(0, 1920, 0);
+    let mut a = bus("A", 2.0);
+    a.output = Some("b".into());
+    let mut b = bus("B", 3.0);
+    b.output = Some("a".into());
+    p.tracks.insert("a".into(), a);
+    p.tracks.insert("b".into(), b);
+    p.tracks.get_mut("t").unwrap().output = Some("a".into());
+    let arr = Arrangement::compile(&p, &ramp_assets(1000, 1000), 1000, None);
+    // A runs first and feeds B; B's output back to A is dropped (to master).
+    let kinds: Vec<_> = arr
+        .tracks
+        .iter()
+        .map(|t| (t.id.as_str(), t.kind, t.output))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("t", RtKind::Audio, Some(0)),
+            ("a", RtKind::Bus(0), Some(1)),
+            ("b", RtKind::Bus(1), None),
+        ]
+    );
+    let (mut engine, mut r) = engine_with(&p, 1000);
+    engine.seek_frames(100).unwrap();
+    engine.play().unwrap();
+    assert!((render(&mut r, 1)[0] - 100.0).abs() < 0.01);
+}
+
+#[test]
+fn soloing_a_track_keeps_its_bus_and_mutes_the_rest() {
+    let mut p = project_with_clip(0, 1920, 0);
+    p.tracks.insert("b".into(), bus("Bus", 2.0));
+    let t = p.tracks.get_mut("t").unwrap();
+    t.output = Some("b".into());
+    t.solo = true;
+    let mut other = p.tracks["t"].clone();
+    other.solo = false;
+    other.output = None;
+    p.tracks.insert("u".into(), other);
+    let (mut engine, mut r) = engine_with(&p, 1000);
+    engine.seek_frames(100).unwrap();
+    engine.play().unwrap();
+    assert!((render(&mut r, 1)[0] - 100.0).abs() < 0.01);
+}
+
+#[test]
+fn master_volume_and_insert_apply_to_the_mix() {
+    let mut p = project_with_clip(0, 1920, 0);
+    p.master.volume_db = -6.0206;
+    let (mut engine, mut r) = engine_with(&p, 1000);
+    engine.seek_frames(100).unwrap();
+    engine.play().unwrap();
+    assert!((render(&mut r, 1)[0] - 50.0).abs() < 0.01);
+
+    // A fully wet delay on the master: the dry clip disappears.
+    p.master.inserts.insert(
+        "d".into(),
+        Insert {
+            order: 1.0,
+            kind: "delay".into(),
+            bypass: false,
+            params: BTreeMap::from([("mix".into(), 1.0), ("time".into(), 500.0)]),
+        },
+    );
+    engine.set_project(&p).unwrap();
+    let out = render(&mut r, 10);
+    assert!(out.iter().all(|s| s.abs() < 1e-6));
+    let meters = engine.meters();
+    assert_eq!(meters.last().unwrap().0, "master");
+}
+
+#[test]
+fn effect_tails_survive_edits_while_playing() {
+    let mut p = project_with_clip(0, 240, 0); // a 125 ms burst
+    let reverb = Insert {
+        order: 1.0,
+        kind: "reverb".into(),
+        bypass: false,
+        params: BTreeMap::from([("mix".into(), 1.0), ("size".into(), 0.9)]),
+    };
+    p.tracks
+        .get_mut("t")
+        .unwrap()
+        .inserts
+        .insert("rv".into(), reverb);
+    let (mut engine, mut r) = engine_with(&p, 1000);
+    engine.play().unwrap();
+    render(&mut r, 400);
+    // An unrelated edit (a fader) arrives mid-tail.
+    p.tracks.get_mut("t").unwrap().volume_db = -0.1;
+    engine.set_project(&p).unwrap();
+    let after = render(&mut r, 50);
+    assert!(
+        after.iter().any(|s| s.abs() > 0.01),
+        "the reverb tail keeps ringing"
+    );
+
+    // Bypassing it stops processing.
+    p.tracks
+        .get_mut("t")
+        .unwrap()
+        .inserts
+        .get_mut("rv")
+        .unwrap()
+        .bypass = true;
+    engine.set_project(&p).unwrap();
+    assert!(render(&mut r, 50).iter().all(|&s| s == 0.0));
+}
+
+#[test]
+fn midi_clips_play_through_the_synth() {
+    // 120 BPM at 48 kHz: a quarter note is 24000 frames.
+    let mut p = Project::new("midi");
+    p.tracks
+        .insert("k".into(), instrument_track(&[(69.0, 960, 960)]));
+    let (mut engine, mut r) = engine_with(&p, 48_000);
+    engine.play().unwrap();
+    let before = render(&mut r, 24_000);
+    assert!(before.iter().all(|&s| s == 0.0), "silent before the note");
+    let during = render(&mut r, 24_000);
+    assert!(during[2000..].iter().any(|s| s.abs() > 0.05), "note sounds");
+    render(&mut r, 48_000);
+    let after = render(&mut r, 1000);
+    assert!(after.iter().all(|s| s.abs() < 1e-3), "and ends");
+
+    // Notes outside the trimmed clip don't play.
+    let t = p.tracks.get_mut("k").unwrap();
+    let clip = t.clips.get_mut("m").unwrap();
+    clip.start_tick = 1920;
+    clip.offset_ticks = 1920;
+    clip.length_ticks = 1920;
+    engine.set_project(&p).unwrap();
+    engine.seek_frames(0).unwrap();
+    assert!(render(&mut r, 96_000).iter().all(|&s| s == 0.0));
+}
+
+#[test]
+fn live_midi_plays_while_stopped_and_is_recorded() {
+    let mut p = Project::new("live");
+    p.tracks.insert("k".into(), instrument_track(&[]));
+    let (mut engine, mut r) = engine_with(&p, 48_000);
+    engine
+        .midi(MidiEvent {
+            pitch: 60,
+            velocity: 100,
+        })
+        .unwrap();
+    assert!(
+        render(&mut r, 4800).iter().all(|&s| s == 0.0),
+        "no target yet"
+    );
+    engine.set_midi_target(Some("k".into())).unwrap();
+    engine
+        .midi(MidiEvent {
+            pitch: 60,
+            velocity: 100,
+        })
+        .unwrap();
+    assert!(render(&mut r, 4800)[1000..].iter().any(|s| s.abs() > 0.05));
+
+    let before = engine.record(None).unwrap();
+    render(&mut r, 480);
+    engine
+        .midi(MidiEvent {
+            pitch: 60,
+            velocity: 0,
+        })
+        .unwrap();
+    render(&mut r, 480);
+    engine.collect_midi();
+    r.process(&mut [0.0; 2], 2);
+    let midi = engine.take_recorded_midi();
+    assert_eq!(midi.len(), 1);
+    assert_eq!(midi[0].frame, 480);
+    assert_eq!(midi[0].event.velocity, 0);
+    let _ = before;
+}

@@ -1,6 +1,6 @@
 //! The audio-thread half of the engine.
 
-use crate::arrangement::{for_each_beat, Arrangement, ClickSegment, RtClip};
+use crate::arrangement::{for_each_beat, Arrangement, ClickSegment, RtClip, RtInsert, RtKind};
 use crate::input::InputShared;
 use crate::processor::AudioBlock;
 use rtrb::{Consumer, Producer};
@@ -33,6 +33,23 @@ pub enum Command {
         enabled: bool,
         gain: f32,
     },
+    /// A note played live, for the track receiving MIDI input.
+    Midi(MidiEvent),
+}
+
+/// A live note on or off. Velocity 0 is note-off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MidiEvent {
+    pub pitch: u8,
+    pub velocity: u8,
+}
+
+/// A live MIDI event that arrived while recording, stamped with the
+/// transport frame of the block it was heard in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordedMidi {
+    pub frame: u64,
+    pub event: MidiEvent,
 }
 
 /// State the audio thread publishes for the UI. Plain atomics: readers may
@@ -221,8 +238,12 @@ pub struct Renderer {
     recording: bool,
     count_in: Option<CountInState>,
     metronome: Metronome,
+    /// Live MIDI heard while recording, for the control side to collect.
+    midi_recorded: Producer<RecordedMidi>,
     scratch_l: Vec<f32>,
     scratch_r: Vec<f32>,
+    master_l: Vec<f32>,
+    master_r: Vec<f32>,
 }
 
 impl Renderer {
@@ -231,6 +252,7 @@ impl Renderer {
         garbage: Producer<Box<Arrangement>>,
         shared: Arc<Shared>,
         input: Arc<InputShared>,
+        midi_recorded: Producer<RecordedMidi>,
         sample_rate: u32,
     ) -> Self {
         Self {
@@ -247,8 +269,11 @@ impl Renderer {
             recording: false,
             count_in: None,
             metronome: Metronome::new(sample_rate),
+            midi_recorded,
             scratch_l: vec![0.0; MAX_BLOCK],
             scratch_r: vec![0.0; MAX_BLOCK],
+            master_l: vec![0.0; MAX_BLOCK],
+            master_r: vec![0.0; MAX_BLOCK],
         }
     }
 
@@ -269,14 +294,17 @@ impl Renderer {
                     self.stop_recording();
                     self.count_in = None;
                     self.playing = false;
+                    self.release_sequenced_notes();
                 }
                 Command::Seek(frame) => {
                     // Moving the playhead mid-take would scramble the take.
                     if !self.recording {
                         self.position = frame;
+                        self.release_sequenced_notes();
                     }
                 }
-                Command::SetArrangement(next) => {
+                Command::SetArrangement(mut next) => {
+                    next.adopt_state(&mut self.arrangement);
                     let old = std::mem::replace(&mut self.arrangement, next);
                     // The garbage queue is as deep as the command queue, so this
                     // only fails if the control side stopped collecting. Dropping
@@ -307,8 +335,40 @@ impl Renderer {
                     self.metronome.enabled = enabled;
                     self.metronome.gain = gain;
                 }
+                Command::Midi(event) => self.play_live(event),
             }
             self.shared.processed.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    fn release_sequenced_notes(&mut self) {
+        for t in &mut self.arrangement.tracks {
+            if let Some(s) = t.synth.as_mut() {
+                s.release_sequenced();
+            }
+        }
+    }
+
+    fn play_live(&mut self, event: MidiEvent) {
+        if let Some(synth) = self
+            .arrangement
+            .tracks
+            .iter_mut()
+            .find(|t| t.live)
+            .and_then(|t| t.synth.as_mut())
+        {
+            if event.velocity > 0 {
+                synth.note_on(event.pitch, event.velocity, None);
+            } else {
+                synth.note_off(event.pitch);
+            }
+        }
+        if self.recording {
+            // Only full if the control side stopped collecting; drop then.
+            let _ = self.midi_recorded.push(RecordedMidi {
+                frame: self.position,
+                event,
+            });
         }
     }
 
@@ -373,10 +433,17 @@ impl Renderer {
                 continue;
             }
             if !self.playing {
-                break;
+                // Stopped: no clips, but live notes and effect tails still sound.
+                self.render_block(chunk, channels, frames, false);
+                for frame in chunk.chunks_exact(channels) {
+                    peak_l = peak_l.max(frame[0].abs());
+                    peak_r = peak_r.max(frame[channels.min(2) - 1].abs());
+                }
+                done += frames;
+                continue;
             }
 
-            self.render_block(chunk, channels, frames);
+            self.render_block(chunk, channels, frames, true);
             if self.metronome.enabled {
                 self.metronome
                     .render(chunk, channels, &self.arrangement.clicks, self.position);
@@ -405,49 +472,148 @@ impl Renderer {
         s.peak_r.fetch_max(peak_r.to_bits(), Ordering::Relaxed);
     }
 
-    fn render_block(&mut self, out: &mut [f32], channels: usize, frames: usize) {
+    /// Renders the mix graph for one block into `out`. With `playing`
+    /// false, clips and clip notes are skipped but synths and effects still
+    /// run, so live playing and reverb tails are heard while stopped.
+    fn render_block(&mut self, out: &mut [f32], channels: usize, frames: usize, playing: bool) {
         let block_start = self.position;
         let block_end = block_start + frames as u64;
         let sample_rate = self.arrangement.sample_rate;
+        let Arrangement {
+            tracks,
+            buses,
+            master_inserts,
+            master_gain,
+            meters,
+            ..
+        } = &mut *self.arrangement;
 
-        for track in &self.arrangement.tracks {
+        for [l, r] in buses.iter_mut() {
+            l[..frames].fill(0.0);
+            r[..frames].fill(0.0);
+        }
+        let master_l = &mut self.master_l[..frames];
+        let master_r = &mut self.master_r[..frames];
+        master_l.fill(0.0);
+        master_r.fill(0.0);
+
+        for track in tracks.iter_mut() {
             let left = &mut self.scratch_l[..frames];
             let right = &mut self.scratch_r[..frames];
-            left.fill(0.0);
-            right.fill(0.0);
+            let mut active = false;
 
-            let mut any = false;
-            // Clips are sorted by start; stop once they begin after this block.
-            for clip in track.clips.iter().take_while(|c| c.start < block_end) {
-                if clip.end() <= block_start {
-                    continue;
-                }
-                mix_clip(clip, block_start, left, right);
-                any = true;
+            if let RtKind::Bus(slot) = track.kind {
+                left.copy_from_slice(&buses[slot][0][..frames]);
+                right.copy_from_slice(&buses[slot][1][..frames]);
+                active = true;
+            } else {
+                left.fill(0.0);
+                right.fill(0.0);
             }
-            if !any {
+
+            if playing {
+                // Clips are sorted by start; stop once they begin after this block.
+                for clip in track.clips.iter().take_while(|c| c.start < block_end) {
+                    if clip.end() <= block_start {
+                        continue;
+                    }
+                    mix_clip(clip, block_start, left, right);
+                    active = true;
+                }
+            }
+
+            if let Some(synth) = track.synth.as_mut() {
+                let mut next = track.notes.partition_point(|n| n.start < block_start);
+                let notes_here =
+                    playing && track.notes.get(next).is_some_and(|n| n.start < block_end);
+                if notes_here || !synth.is_silent() {
+                    active = true;
+                    for i in 0..frames {
+                        let frame = block_start + i as u64;
+                        while playing
+                            && next < track.notes.len()
+                            && track.notes[next].start == frame
+                        {
+                            let n = track.notes[next];
+                            synth.note_on(n.pitch, n.velocity, Some(n.end));
+                            next += 1;
+                        }
+                        let s = synth.next_sample(frame);
+                        left[i] += s;
+                        right[i] += s;
+                    }
+                }
+            }
+
+            if !active && track.inserts.is_empty() {
                 continue;
             }
+            run_inserts(&mut track.inserts, left, right, sample_rate);
 
-            // Insert chain goes here: `processor.process(&mut block)` for each
-            // insert, in place on the track's scratch buffers.
-            let _block = AudioBlock {
+            for send in track.sends.iter().filter(|s| s.pre_fader) {
+                let [bl, br] = &mut buses[send.bus];
+                for i in 0..frames {
+                    bl[i] += left[i] * send.gain;
+                    br[i] += right[i] * send.gain;
+                }
+            }
+
+            let mut peak = 0.0f32;
+            for i in 0..frames {
+                left[i] *= track.gain_l;
+                right[i] *= track.gain_r;
+                peak = peak.max(left[i].abs()).max(right[i].abs());
+            }
+            meters.report(track.meter, peak);
+
+            for send in track.sends.iter().filter(|s| !s.pre_fader) {
+                let [bl, br] = &mut buses[send.bus];
+                for i in 0..frames {
+                    bl[i] += left[i] * send.gain;
+                    br[i] += right[i] * send.gain;
+                }
+            }
+
+            let (dl, dr): (&mut [f32], &mut [f32]) = match track.output {
+                Some(bus) => {
+                    let [bl, br] = &mut buses[bus];
+                    (&mut bl[..frames], &mut br[..frames])
+                }
+                None => (&mut *master_l, &mut *master_r),
+            };
+            for i in 0..frames {
+                dl[i] += left[i];
+                dr[i] += right[i];
+            }
+        }
+
+        run_inserts(master_inserts, master_l, master_r, sample_rate);
+        let mut peak = 0.0f32;
+        for i in 0..frames {
+            let l = master_l[i] * *master_gain;
+            let r = master_r[i] * *master_gain;
+            peak = peak.max(l.abs()).max(r.abs());
+            let frame = &mut out[i * channels..(i + 1) * channels];
+            if channels == 1 {
+                frame[0] += 0.5 * (l + r);
+            } else {
+                frame[0] += l;
+                frame[1] += r;
+            }
+        }
+        meters.report(meters.ids.len() - 1, peak);
+    }
+}
+
+#[inline]
+fn run_inserts(inserts: &mut [RtInsert], left: &mut [f32], right: &mut [f32], sample_rate: u32) {
+    for ins in inserts.iter_mut().filter(|i| !i.bypass) {
+        if let Some(fx) = ins.fx.as_mut() {
+            fx.process(&mut AudioBlock {
                 left: &mut *left,
                 right: &mut *right,
                 sample_rate,
-            };
-
-            for i in 0..frames {
-                let l = left[i] * track.gain_l;
-                let r = right[i] * track.gain_r;
-                let frame = &mut out[i * channels..(i + 1) * channels];
-                if channels == 1 {
-                    frame[0] += 0.5 * (l + r);
-                } else {
-                    frame[0] += l;
-                    frame[1] += r;
-                }
-            }
+            });
         }
     }
 }

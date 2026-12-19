@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { InputDevice, InputStatus, TransportState } from "../engine/bridge";
+import type { InputDevice, InputStatus, MidiInput, TransportState } from "../engine/bridge";
 
 /** This person's recording setup. Device-specific, so kept on this machine. */
 export interface RecordSettings {
@@ -10,6 +10,8 @@ export interface RecordSettings {
   metronomeVolume: number;
   /** Added to the latency the devices report; positive moves takes earlier. */
   offsetMs: number;
+  /** MIDI input port name, or null for none. */
+  midiInputId: string | null;
 }
 
 export const DEFAULT_RECORD_SETTINGS: RecordSettings = {
@@ -18,6 +20,7 @@ export const DEFAULT_RECORD_SETTINGS: RecordSettings = {
   metronome: false,
   metronomeVolume: 0.6,
   offsetMs: 0,
+  midiInputId: null,
 };
 
 interface Props {
@@ -29,6 +32,9 @@ interface Props {
   canRecord: boolean;
   onRecord(): void;
   listDevices(): Promise<InputDevice[]>;
+  midiInput: MidiInput | null;
+  midiError: string | null;
+  listMidiInputs(): Promise<MidiInput[]>;
 }
 
 /** Peak level as a 0..1 meter fill on a -60..0 dB scale. */
@@ -47,9 +53,12 @@ export function RecordPanel(p: Props) {
   const t = p.transport;
   const active = t.recording || t.countingIn;
 
+  const [midiInputs, setMidiInputs] = useState<MidiInput[]>([]);
   useEffect(() => {
-    if (open) void p.listDevices().then(setDevices).catch(() => setDevices([]));
-  }, [open, p.listDevices]);
+    if (!open) return;
+    void p.listDevices().then(setDevices).catch(() => setDevices([]));
+    void p.listMidiInputs().then(setMidiInputs).catch(() => setMidiInputs([]));
+  }, [open, p.listDevices, p.listMidiInputs]);
 
   const [meter, setMeter] = useState({ l: 0, r: 0 });
   useEffect(() => {
@@ -141,6 +150,29 @@ export function RecordPanel(p: Props) {
                 </div>
               </div>
             )}
+            <label>
+              MIDI input
+              <select
+                value={s.midiInputId ?? ""}
+                onChange={(e) => update({ midiInputId: e.target.value || null })}
+                aria-label="MIDI input device"
+              >
+                <option value="">{midiInputs.length === 0 ? "None found" : "Off"}</option>
+                {s.midiInputId && !midiInputs.some((m) => m.id === s.midiInputId) && (
+                  <option value={s.midiInputId}>{s.midiInputId}</option>
+                )}
+                {midiInputs.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name}
+                  </option>
+                ))}
+              </select>
+              <small>
+                Notes play the focused instrument track (or the armed one). No keyboard? Turn on Keys in the
+                bottom panel and play with A–K.
+              </small>
+            </label>
+            {p.midiError && <div className="record-error">{p.midiError}</div>}
             <label>
               Latency compensation
               <div className="row">

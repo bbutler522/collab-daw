@@ -1,10 +1,12 @@
 //! The control-thread half of the engine.
 
-use crate::arrangement::Arrangement;
+use crate::arrangement::{Arrangement, Meters};
 use crate::decode::{self, DecodeError};
 use crate::input::InputShared;
 use crate::recording::RecordMarks;
-use crate::renderer::{Command, CountIn, Renderer, Shared, TransportState};
+use crate::renderer::{
+    Command, CountIn, MidiEvent, RecordedMidi, Renderer, Shared, TransportState,
+};
 use crate::{AudioData, Peaks};
 use daw_model::{Asset, Project};
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -15,6 +17,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const QUEUE_DEPTH: usize = 256;
+/// Live MIDI events buffered between collections (every ~33 ms).
+const MIDI_RECORD_DEPTH: usize = 4096;
 /// Source frames summarised by each waveform peak.
 pub const SAMPLES_PER_PEAK: u32 = 256;
 
@@ -49,6 +53,13 @@ pub struct Engine {
     assets: HashMap<String, Arc<AudioData>>,
     /// The most recent project, so newly loaded assets can be compiled in.
     project: Option<Project>,
+    /// The instrument track that plays live MIDI input.
+    midi_target: Option<String>,
+    /// Meters of the arrangement most recently sent.
+    meters: Arc<Meters>,
+    midi_recorded: Consumer<RecordedMidi>,
+    /// Live MIDI collected during the current take.
+    midi_take: Vec<RecordedMidi>,
 }
 
 impl Engine {
@@ -58,11 +69,13 @@ impl Engine {
         let (gc_tx, gc_rx) = RingBuffer::new(QUEUE_DEPTH);
         let shared = Arc::new(Shared::new());
         let input = Arc::new(InputShared::default());
+        let (midi_tx, midi_rx) = RingBuffer::new(MIDI_RECORD_DEPTH);
         let renderer = Renderer::new(
             cmd_rx,
             gc_tx,
             Arc::clone(&shared),
             Arc::clone(&input),
+            midi_tx,
             sample_rate,
         );
         let engine = Self {
@@ -74,6 +87,10 @@ impl Engine {
             sent: 0,
             assets: HashMap::new(),
             project: None,
+            midi_target: None,
+            meters: Arc::default(),
+            midi_recorded: midi_rx,
+            midi_take: Vec::new(),
         };
         (engine, renderer)
     }
@@ -126,9 +143,51 @@ impl Engine {
     /// Compiles the project and hands it to the audio thread.
     pub fn set_project(&mut self, project: &Project) -> Result<(), EngineError> {
         self.collect_garbage();
-        let arrangement = Arrangement::compile(project, &self.assets, self.sample_rate);
+        let arrangement = Arrangement::compile(
+            project,
+            &self.assets,
+            self.sample_rate,
+            self.midi_target.as_deref(),
+        );
+        self.meters = Arc::clone(&arrangement.meters);
         self.project = Some(project.clone());
         self.send(Command::SetArrangement(Box::new(arrangement)))
+    }
+
+    /// Routes live MIDI to `track_id` (an instrument track), or nowhere.
+    pub fn set_midi_target(&mut self, track_id: Option<String>) -> Result<(), EngineError> {
+        if self.midi_target == track_id {
+            return Ok(());
+        }
+        self.midi_target = track_id;
+        match self.project.take() {
+            Some(project) => self.set_project(&project),
+            None => Ok(()),
+        }
+    }
+
+    /// Plays a live note on the MIDI target (velocity 0 releases it).
+    pub fn midi(&mut self, event: MidiEvent) -> Result<(), EngineError> {
+        self.send(Command::Midi(event))
+    }
+
+    /// Per-track peak levels (and `master`) since the last call.
+    pub fn meters(&self) -> Vec<(String, f32)> {
+        self.meters.take()
+    }
+
+    /// Moves live MIDI heard while recording out of the audio thread's
+    /// queue. Call regularly while recording so the queue never fills.
+    pub fn collect_midi(&mut self) {
+        while let Ok(ev) = self.midi_recorded.pop() {
+            self.midi_take.push(ev);
+        }
+    }
+
+    /// The MIDI recorded in the last take, emptied.
+    pub fn take_recorded_midi(&mut self) -> Vec<RecordedMidi> {
+        self.collect_midi();
+        std::mem::take(&mut self.midi_take)
     }
 
     pub fn play(&mut self) -> Result<(), EngineError> {
@@ -159,6 +218,11 @@ impl Engine {
     /// Input state shared with input streams and the renderer.
     pub fn input(&self) -> &Arc<InputShared> {
         &self.input
+    }
+
+    /// Output latency the device reports, in frames.
+    pub fn output_latency_frames(&self) -> u32 {
+        self.shared.output_latency.load(Ordering::Relaxed)
     }
 
     /// Output plus input latency the devices report, in frames.
@@ -199,6 +263,8 @@ impl Engine {
     /// Returns the take counter to pass to [`Engine::finish_recording`].
     pub fn record(&mut self, count_in: Option<CountIn>) -> Result<u64, EngineError> {
         let before = self.shared.rec_started.load(Ordering::Acquire);
+        self.collect_midi();
+        self.midi_take.clear();
         self.send(Command::Record(count_in))?;
         Ok(before)
     }

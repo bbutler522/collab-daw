@@ -10,7 +10,7 @@ publish.workspace = true
 default = ["device"]
 # Audio device output through cpal. Disable to build and test the engine on
 # machines without audio hardware or system audio headers.
-device = ["dep:cpal"]
+device = ["dep:cpal", "dep:midir"]
 
 [dependencies]
 daw-model.workspace = true
@@ -22,3 +22,4 @@ rtrb = "0.4"
 flacenc = { version = "0.5", default-features = false, features = ["par"] }
 sha2 = "0.10"
 cpal = { version = "0.18", optional = true }
+midir = { version = "0.11", optional = true }

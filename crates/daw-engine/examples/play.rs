@@ -28,6 +28,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         mute: false,
         solo: false,
         clips: Default::default(),
+        output: None,
+        sends: Default::default(),
+        inserts: Default::default(),
+        instrument: None,
     };
     track.clips.insert(
         "clip".into(),

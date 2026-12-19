@@ -1,0 +1,59 @@
+{
+  "effects": {
+    "eq": {
+      "label": "EQ",
+      "params": [
+        { "id": "lowFreq", "label": "Low freq", "min": 20, "max": 1000, "default": 120, "unit": "Hz", "scale": "log" },
+        { "id": "lowGain", "label": "Low gain", "min": -18, "max": 18, "default": 0, "unit": "dB" },
+        { "id": "midFreq", "label": "Mid freq", "min": 100, "max": 10000, "default": 1000, "unit": "Hz", "scale": "log" },
+        { "id": "midGain", "label": "Mid gain", "min": -18, "max": 18, "default": 0, "unit": "dB" },
+        { "id": "midQ", "label": "Mid Q", "min": 0.3, "max": 8, "default": 1, "unit": "", "scale": "log" },
+        { "id": "highFreq", "label": "High freq", "min": 1000, "max": 20000, "default": 8000, "unit": "Hz", "scale": "log" },
+        { "id": "highGain", "label": "High gain", "min": -18, "max": 18, "default": 0, "unit": "dB" }
+      ]
+    },
+    "compressor": {
+      "label": "Compressor",
+      "params": [
+        { "id": "threshold", "label": "Threshold", "min": -60, "max": 0, "default": -18, "unit": "dB" },
+        { "id": "ratio", "label": "Ratio", "min": 1, "max": 20, "default": 4, "unit": ":1", "scale": "log" },
+        { "id": "attack", "label": "Attack", "min": 0.1, "max": 100, "default": 10, "unit": "ms", "scale": "log" },
+        { "id": "release", "label": "Release", "min": 10, "max": 1000, "default": 120, "unit": "ms", "scale": "log" },
+        { "id": "makeup", "label": "Makeup", "min": 0, "max": 24, "default": 0, "unit": "dB" }
+      ]
+    },
+    "reverb": {
+      "label": "Reverb",
+      "params": [
+        { "id": "size", "label": "Size", "min": 0, "max": 1, "default": 0.6, "unit": "%" },
+        { "id": "damping", "label": "Damping", "min": 0, "max": 1, "default": 0.4, "unit": "%" },
+        { "id": "width", "label": "Width", "min": 0, "max": 1, "default": 1, "unit": "%" },
+        { "id": "mix", "label": "Mix", "min": 0, "max": 1, "default": 0.25, "unit": "%" }
+      ]
+    },
+    "delay": {
+      "label": "Delay",
+      "params": [
+        { "id": "time", "label": "Time", "min": 10, "max": 2000, "default": 375, "unit": "ms", "scale": "log" },
+        { "id": "feedback", "label": "Feedback", "min": 0, "max": 0.95, "default": 0.35, "unit": "%" },
+        { "id": "mix", "label": "Mix", "min": 0, "max": 1, "default": 0.25, "unit": "%" }
+      ]
+    }
+  },
+  "instruments": {
+    "synth": {
+      "label": "Basic synth",
+      "params": [
+        { "id": "wave", "label": "Wave", "min": 0, "max": 3, "default": 0, "unit": "", "step": 1, "choices": ["Saw", "Square", "Triangle", "Sine"] },
+        { "id": "attack", "label": "Attack", "min": 1, "max": 2000, "default": 5, "unit": "ms", "scale": "log" },
+        { "id": "decay", "label": "Decay", "min": 1, "max": 4000, "default": 300, "unit": "ms", "scale": "log" },
+        { "id": "sustain", "label": "Sustain", "min": 0, "max": 1, "default": 0.6, "unit": "%" },
+        { "id": "release", "label": "Release", "min": 1, "max": 4000, "default": 250, "unit": "ms", "scale": "log" },
+        { "id": "cutoff", "label": "Cutoff", "min": 40, "max": 18000, "default": 3000, "unit": "Hz", "scale": "log" },
+        { "id": "resonance", "label": "Resonance", "min": 0, "max": 0.95, "default": 0.2, "unit": "%" },
+        { "id": "envAmount", "label": "Filter env", "min": 0, "max": 1, "default": 0.3, "unit": "%" },
+        { "id": "gain", "label": "Level", "min": -36, "max": 6, "default": -9, "unit": "dB" }
+      ]
+    }
+  }
+}

@@ -103,9 +103,9 @@ impl Peaks {
         }
         let mut min = Vec::with_capacity(n);
         let mut max = Vec::with_capacity(n);
-        for pair in body[..2 * n].chunks_exact(2) {
-            min.push(f32::from(pair[0] as i8) / SCALE);
-            max.push(f32::from(pair[1] as i8) / SCALE);
+        for &[lo, hi] in body[..2 * n].as_chunks::<2>().0 {
+            min.push(f32::from(lo as i8) / SCALE);
+            max.push(f32::from(hi as i8) / SCALE);
         }
         Ok(Self {
             samples_per_peak,

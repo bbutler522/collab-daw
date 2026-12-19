@@ -1,16 +1,16 @@
 //! The insert-effect extension point.
 //!
-//! Every per-track effect, whether built in or a hosted VST3/CLAP plugin, will
-//! implement [`Processor`]. Milestone 1 ships no effects; the trait exists so
-//! the renderer's per-track signal path already has the shape plugins need:
-//! render clips into a scratch buffer, run the insert chain over it in place,
-//! then apply fader and pan and sum into the master bus.
+//! Every insert effect, whether built in (see [`crate::dsp`]) or a hosted
+//! VST3/CLAP plugin later, implements [`Processor`]. The renderer runs each
+//! track's chain in place over the track's scratch buffers, then applies
+//! fader and pan and sums into a bus or the master.
 //!
-//! Plugin instances are long-lived and stateful (reverb tails, UI state), so
-//! they will be owned by the engine and keyed by the insert's id in the
-//! project document, not rebuilt every time the arrangement is recompiled.
-//! Hosting will happen out of process eventually so a crashing plugin cannot
-//! take the session down.
+//! Instances are long-lived and stateful (reverb tails, envelopes). Each
+//! compile builds fresh ones, but when the new arrangement reaches the audio
+//! thread the renderer moves the running instance with the same insert id
+//! across and only applies the new parameters, so editing a project while it
+//! plays never cuts a tail. Hosting will happen out of process eventually so
+//! a crashing plugin cannot take the session down.
 
 /// A block of planar stereo audio processed in place.
 pub struct AudioBlock<'a> {
@@ -28,6 +28,11 @@ pub trait Processor: Send {
         0
     }
 
-    /// Clears internal state (delay lines, envelopes) on transport jumps.
+    /// Clears internal state (delay lines, envelopes).
     fn reset(&mut self) {}
+
+    /// Applies parameter values (in the device's spec order). Called on the
+    /// audio thread when an edited arrangement arrives, so it must not
+    /// allocate either.
+    fn set_params(&mut self, _params: &daw_model::devices::ParamValues) {}
 }

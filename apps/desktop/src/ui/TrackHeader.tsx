@@ -20,16 +20,22 @@ interface Props {
   doc: Y.Doc;
   trackId: Id;
   track: Track;
+  /** Live MIDI plays this track; the mixer highlights it. */
+  focused: boolean;
+  onFocus(): void;
   arm?: ArmControl;
   /** Other people who armed this track, and whether they're recording. */
   armedBy?: { name: string; color: string; active: boolean }[];
 }
 
-const formatDb = (db: number) => (db <= -60 ? "-∞" : `${db > 0 ? "+" : ""}${db.toFixed(1)}`);
-const formatPan = (pan: number) =>
+export const KIND_BADGES = { audio: "♪", instrument: "🎹", bus: "⇶" } as const;
+const KIND_TITLES = { audio: "Audio track", instrument: "Instrument track (built-in synth)", bus: "Bus" } as const;
+
+export const formatDb = (db: number) => (db <= -60 ? "-∞" : `${db > 0 ? "+" : ""}${db.toFixed(1)}`);
+export const formatPan = (pan: number) =>
   Math.abs(pan) < 0.005 ? "C" : `${Math.round(Math.abs(pan) * 100)}${pan < 0 ? "L" : "R"}`;
 
-export function TrackHeader({ doc, trackId, track, arm, armedBy = [] }: Props) {
+export function TrackHeader({ doc, trackId, track, arm, armedBy = [], focused, onFocus }: Props) {
   const [name, setName] = useState(track.name);
   useEffect(() => setName(track.name), [track.name]);
   const commitName = () => {
@@ -39,10 +45,17 @@ export function TrackHeader({ doc, trackId, track, arm, armedBy = [] }: Props) {
   };
 
   return (
-    <div className="track-header" style={{ ["--track-color" as string]: track.color }}>
+    <div
+      className={`track-header${focused ? " focused" : ""}`}
+      style={{ ["--track-color" as string]: track.color }}
+      onPointerDown={onFocus}
+    >
       <div className="track-color" />
       <div className="track-controls">
         <div className="track-top">
+          <span className={`kind-badge ${track.kind}`} title={KIND_TITLES[track.kind] ?? track.kind}>
+            {KIND_BADGES[track.kind] ?? "?"}
+          </span>
           <input
             className="track-name"
             value={name}
@@ -93,7 +106,12 @@ export function TrackHeader({ doc, trackId, track, arm, armedBy = [] }: Props) {
         </div>
         {(arm?.channels || armedBy.length > 0) && (
           <div className="arm-row">
-            {arm?.channels && (
+            {arm?.channels && track.kind === "instrument" && (
+              <span className="arm-midi" title="Records notes from your MIDI input or the on-screen keyboard">
+                MIDI in
+              </span>
+            )}
+            {arm?.channels && track.kind === "audio" && (
               <select
                 className="arm-input"
                 value={arm.channels.join(",")}

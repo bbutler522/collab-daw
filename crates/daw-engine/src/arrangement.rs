@@ -5,9 +5,14 @@
 //! to decoded audio). It runs on a control thread and the result is handed to
 //! the renderer whole, so the audio thread never sees a half-applied edit.
 
+use crate::dsp::{create_effect, Synth};
+use crate::processor::Processor;
+use crate::renderer::MAX_BLOCK;
 use crate::AudioData;
-use daw_model::{db_to_gain, ClipSource, Project};
+use daw_model::devices::{devices, ParamValues, MAX_PARAMS};
+use daw_model::{db_to_gain, ordered_inserts, ClipSource, Id, Insert, Project, TrackKind};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -30,13 +35,95 @@ impl RtClip {
     }
 }
 
-#[derive(Debug, Clone)]
+/// A note from a clip, in transport frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RtNote {
+    pub start: u64,
+    pub end: u64,
+    pub pitch: u8,
+    pub velocity: u8,
+}
+
+/// An insert effect slot. `fx` is `None` for kinds this version can't run,
+/// which pass audio through.
+pub struct RtInsert {
+    pub id: String,
+    pub kind: String,
+    pub bypass: bool,
+    pub params: ParamValues,
+    pub fx: Option<Box<dyn Processor>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RtSend {
+    /// Bus slot it feeds.
+    pub bus: usize,
+    pub gain: f32,
+    pub pre_fader: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RtKind {
+    Audio,
+    Instrument,
+    /// A bus reading its input from this bus slot.
+    Bus(usize),
+}
+
 pub struct RtTrack {
+    pub id: String,
+    pub kind: RtKind,
+    /// Audio clips, sorted by start frame.
+    pub clips: Vec<RtClip>,
+    /// MIDI notes, sorted by start frame.
+    pub notes: Vec<RtNote>,
+    pub synth: Option<Box<Synth>>,
+    pub synth_params: ParamValues,
+    pub inserts: Vec<RtInsert>,
     pub gain_l: f32,
     pub gain_r: f32,
-    /// Sorted by start frame.
-    pub clips: Vec<RtClip>,
+    /// Bus slot this track feeds; `None` is the master.
+    pub output: Option<usize>,
+    pub sends: Vec<RtSend>,
+    /// Index into [`Arrangement::meters`].
+    pub meter: usize,
+    /// Receives notes played live on a MIDI keyboard.
+    pub live: bool,
 }
+
+/// Peak levels the audio thread publishes per track (and the master, last),
+/// as f32 bits. Read-and-reset by the UI side.
+#[derive(Debug, Default)]
+pub struct Meters {
+    pub ids: Vec<String>,
+    pub peaks: Vec<AtomicU32>,
+}
+
+impl Meters {
+    fn new(ids: Vec<String>) -> Self {
+        let peaks = ids.iter().map(|_| AtomicU32::new(0)).collect();
+        Self { ids, peaks }
+    }
+
+    #[inline]
+    pub fn report(&self, index: usize, peak: f32) {
+        if let Some(m) = self.peaks.get(index) {
+            m.fetch_max(peak.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// Loudest peak per id since the last call.
+    pub fn take(&self) -> Vec<(String, f32)> {
+        self.ids
+            .iter()
+            .zip(&self.peaks)
+            .map(|(id, p)| (id.clone(), f32::from_bits(p.swap(0, Ordering::Relaxed))))
+            .collect()
+    }
+}
+
+/// The id the master's meter is published under.
+pub const MASTER_METER: &str = "master";
 
 /// A stretch of constant tempo and meter, for the metronome. Beat 0 of a
 /// segment is a downbeat.
@@ -80,13 +167,34 @@ pub fn for_each_beat(segments: &[ClickSegment], from: u64, to: u64, mut f: impl 
     }
 }
 
-#[derive(Debug, Clone, Default)]
+/// The render graph. Tracks are in processing order: every source track
+/// first, then buses ordered so each bus runs after everything feeding it.
 pub struct Arrangement {
     pub sample_rate: u32,
     pub tracks: Vec<RtTrack>,
+    /// Input buffers of the buses, [left, right], `MAX_BLOCK` long.
+    pub buses: Vec<[Vec<f32>; 2]>,
+    pub master_inserts: Vec<RtInsert>,
+    pub master_gain: f32,
+    pub meters: Arc<Meters>,
     pub end_frame: u64,
     /// Beat grid for the metronome.
     pub clicks: Vec<ClickSegment>,
+}
+
+impl Default for Arrangement {
+    fn default() -> Self {
+        Self {
+            sample_rate: 48_000,
+            tracks: Vec::new(),
+            buses: Vec::new(),
+            master_inserts: Vec::new(),
+            master_gain: 1.0,
+            meters: Arc::new(Meters::new(vec![MASTER_METER.into()])),
+            end_frame: 0,
+            clicks: Vec::new(),
+        }
+    }
 }
 
 /// The metronome grid of a tempo map: one segment per tempo point, with
@@ -133,86 +241,323 @@ pub fn pan_gains(pan: f32) -> (f32, f32) {
     ((1.0 - pan).min(1.0), (1.0 + pan).min(1.0))
 }
 
+fn compile_inserts(
+    inserts: &std::collections::BTreeMap<String, Insert>,
+    sample_rate: u32,
+) -> Vec<RtInsert> {
+    let specs = &devices().effects;
+    ordered_inserts(inserts)
+        .into_iter()
+        .map(|(id, ins)| {
+            let params = specs
+                .get(&ins.kind)
+                .map(|spec| spec.resolve(&ins.params))
+                .unwrap_or([0.0; MAX_PARAMS]);
+            RtInsert {
+                id: id.clone(),
+                kind: ins.kind.clone(),
+                bypass: ins.bypass,
+                params,
+                fx: create_effect(&ins.kind, sample_rate, &params),
+            }
+        })
+        .collect()
+}
+
+/// Orders bus ids so that a bus comes after every bus feeding it. Buses
+/// caught in a cycle (which the UI prevents, but two people can create
+/// concurrently) keep display order, and the edges that would loop are
+/// dropped by the caller.
+fn order_buses(project: &Project, buses: &[&Id]) -> Vec<Id> {
+    let feeds = |id: &Id| -> Vec<&Id> {
+        let t = &project.tracks[id];
+        t.output
+            .iter()
+            .chain(t.sends.values().map(|s| &s.target))
+            .filter(|target| *target != id && buses.contains(target))
+            .collect()
+    };
+    let mut indegree: HashMap<&Id, usize> = buses.iter().map(|b| (*b, 0)).collect();
+    for b in buses {
+        for t in feeds(b) {
+            *indegree.get_mut(t).unwrap() += 1;
+        }
+    }
+    let mut order: Vec<Id> = Vec::with_capacity(buses.len());
+    let mut done: Vec<bool> = vec![false; buses.len()];
+    while let Some(i) = (0..buses.len()).find(|&i| !done[i] && indegree[buses[i]] == 0) {
+        done[i] = true;
+        order.push(buses[i].clone());
+        for t in feeds(buses[i]) {
+            *indegree.get_mut(t).unwrap() -= 1;
+        }
+    }
+    for (i, b) in buses.iter().enumerate() {
+        if !done[i] {
+            order.push((*b).clone());
+        }
+    }
+    order
+}
+
 impl Arrangement {
     /// Compiles `project` against decoded assets.
     ///
     /// `assets` must already be resampled to `sample_rate`. Clips whose asset
     /// isn't loaded yet are skipped rather than failing the whole compile: in
     /// a shared project that is normal while a file downloads.
+    /// `live_target` is the instrument track that plays MIDI input.
     pub fn compile(
         project: &Project,
         assets: &HashMap<String, Arc<AudioData>>,
         sample_rate: u32,
+        live_target: Option<&str>,
     ) -> Self {
         let sr = f64::from(sample_rate);
         let tempo = project.tempo();
-        let any_solo = project.tracks.values().any(|t| t.solo);
+        let any_solo = project
+            .tracks
+            .values()
+            .any(|t| t.solo && t.kind != TrackKind::Bus);
         let declick = u64::from(sample_rate / 500); // 2 ms
+        let to_frame = |tick: i64| (tempo.tick_to_seconds(tick) * sr).round();
+
+        let ordered = project.ordered_tracks();
+        let bus_ids: Vec<&Id> = ordered
+            .iter()
+            .filter(|(_, t)| t.kind == TrackKind::Bus)
+            .map(|(id, _)| *id)
+            .collect();
+        let bus_order = order_buses(project, &bus_ids);
+        let slot_of = |id: &Id| bus_order.iter().position(|b| b == id);
 
         let mut tracks = Vec::new();
         let mut end_frame = 0;
-        for (_, track) in project.ordered_tracks() {
-            if track.mute || (any_solo && !track.solo) {
+        let sources = ordered.iter().filter(|(_, t)| t.kind != TrackKind::Bus);
+        let buses = bus_order.iter().map(|id| (id, &project.tracks[id]));
+        for (id, track) in sources.map(|(id, t)| (*id, *t)).chain(buses) {
+            let my_slot = slot_of(id);
+            let silenced = match track.kind {
+                TrackKind::Bus => false,
+                _ => track.mute || (any_solo && !track.solo),
+            };
+            if silenced {
                 continue;
             }
-            let volume = db_to_gain(track.volume_db);
+            let volume = if track.mute {
+                0.0
+            } else {
+                db_to_gain(track.volume_db)
+            };
             let (pl, pr) = pan_gains(track.pan);
-
-            let mut clips: Vec<RtClip> = track
-                .clips
-                .values()
-                .filter_map(|clip| {
-                    let ClipSource::Audio { asset_id } = &clip.source;
-                    let audio = assets.get(asset_id)?;
-                    if clip.length_ticks <= 0 {
-                        return None;
-                    }
-                    let start_secs = tempo.tick_to_seconds(clip.start_tick);
-                    let end_secs = tempo.tick_to_seconds(clip.end_tick());
-                    let offset_secs = clip.offset_ticks.max(0) as f64
-                        * tempo.seconds_per_tick_at(clip.start_tick);
-
-                    let mut start = (start_secs * sr).round();
-                    let mut src_offset = (offset_secs * sr).round();
-                    let mut len = ((end_secs - start_secs) * sr).round();
-                    // A clip dragged before zero plays from where it crosses zero.
-                    if start < 0.0 {
-                        src_offset -= start;
-                        len += start;
-                        start = 0.0;
-                    }
-                    let available = audio.frames() as f64 - src_offset;
-                    let len = len.min(available);
-                    if len <= 0.0 {
-                        return None;
-                    }
-                    let len = len as u64;
-                    Some(RtClip {
-                        start: start as u64,
-                        len,
-                        src_offset: src_offset as u64,
-                        gain: db_to_gain(clip.gain_db),
-                        declick_frames: declick.min(len / 2),
-                        audio: Arc::clone(audio),
+            // A bus may only feed buses after it, or audio would loop.
+            let reachable = |target: &Id| -> Option<usize> {
+                let slot = slot_of(target)?;
+                match my_slot {
+                    Some(me) if slot <= me => None,
+                    _ => Some(slot),
+                }
+            };
+            let output = track.output.as_ref().and_then(reachable);
+            let sends = if track.mute {
+                Vec::new()
+            } else {
+                track
+                    .sends
+                    .values()
+                    .filter_map(|s| {
+                        let gain = db_to_gain(s.level_db);
+                        (gain > 0.0).then_some(RtSend {
+                            bus: reachable(&s.target)?,
+                            gain,
+                            pre_fader: s.pre_fader,
+                        })
                     })
-                })
-                .collect();
+                    .collect()
+            };
+
+            let mut clips = Vec::new();
+            let mut notes = Vec::new();
+            for clip in track.clips.values() {
+                if clip.length_ticks <= 0 || track.kind == TrackKind::Bus {
+                    continue;
+                }
+                match &clip.source {
+                    ClipSource::Audio { asset_id } if track.kind == TrackKind::Audio => {
+                        let Some(audio) = assets.get(asset_id) else {
+                            continue;
+                        };
+                        let start_secs = tempo.tick_to_seconds(clip.start_tick);
+                        let end_secs = tempo.tick_to_seconds(clip.end_tick());
+                        let offset_secs = clip.offset_ticks.max(0) as f64
+                            * tempo.seconds_per_tick_at(clip.start_tick);
+
+                        let mut start = (start_secs * sr).round();
+                        let mut src_offset = (offset_secs * sr).round();
+                        let mut len = ((end_secs - start_secs) * sr).round();
+                        // A clip dragged before zero plays from where it crosses zero.
+                        if start < 0.0 {
+                            src_offset -= start;
+                            len += start;
+                            start = 0.0;
+                        }
+                        let available = audio.frames() as f64 - src_offset;
+                        let len = len.min(available);
+                        if len <= 0.0 {
+                            continue;
+                        }
+                        let len = len as u64;
+                        clips.push(RtClip {
+                            start: start as u64,
+                            len,
+                            src_offset: src_offset as u64,
+                            gain: db_to_gain(clip.gain_db),
+                            declick_frames: declick.min(len / 2),
+                            audio: Arc::clone(audio),
+                        });
+                    }
+                    ClipSource::Midi { notes: clip_notes }
+                        if track.kind == TrackKind::Instrument =>
+                    {
+                        let source_start = clip.start_tick - clip.offset_ticks;
+                        let gain = db_to_gain(clip.gain_db);
+                        for n in clip_notes.values() {
+                            let start_tick = source_start + n.start_tick;
+                            let end_tick = (start_tick + n.length_ticks).min(clip.end_tick());
+                            if start_tick < clip.start_tick || start_tick >= end_tick {
+                                continue;
+                            }
+                            let (start, end) = (to_frame(start_tick), to_frame(end_tick));
+                            if start < 0.0 || end <= start {
+                                continue;
+                            }
+                            let velocity = (n.velocity * gain).round().clamp(1.0, 127.0) as u8;
+                            notes.push(RtNote {
+                                start: start as u64,
+                                end: end as u64,
+                                pitch: n.pitch.round().clamp(0.0, 127.0) as u8,
+                                velocity,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
             clips.sort_by_key(|c| c.start);
-            if let Some(end) = clips.iter().map(RtClip::end).max() {
+            notes.sort_by_key(|n| (n.start, n.pitch));
+            let last = clips
+                .iter()
+                .map(RtClip::end)
+                .chain(notes.iter().map(|n| n.end))
+                .max();
+            if let Some(end) = last {
                 end_frame = end_frame.max(end);
             }
+
+            let (synth, synth_params) = match track.kind {
+                TrackKind::Instrument => {
+                    let kind = track
+                        .instrument
+                        .as_ref()
+                        .map_or("synth", |i| i.kind.as_str());
+                    match devices().instruments.get(kind) {
+                        Some(spec) if kind == "synth" => {
+                            let params = spec.resolve(
+                                &track
+                                    .instrument
+                                    .as_ref()
+                                    .map(|i| i.params.clone())
+                                    .unwrap_or_default(),
+                            );
+                            let mut synth = Box::new(Synth::new(sample_rate));
+                            synth.set_params(&params);
+                            (Some(synth), params)
+                        }
+                        _ => (None, [0.0; MAX_PARAMS]),
+                    }
+                }
+                _ => (None, [0.0; MAX_PARAMS]),
+            };
+
             tracks.push(RtTrack {
+                id: id.clone(),
+                kind: match (track.kind, my_slot) {
+                    (TrackKind::Bus, Some(slot)) => RtKind::Bus(slot),
+                    (TrackKind::Instrument, _) => RtKind::Instrument,
+                    _ => RtKind::Audio,
+                },
+                clips,
+                notes,
+                synth,
+                synth_params,
+                inserts: compile_inserts(&track.inserts, sample_rate),
                 gain_l: volume * pl,
                 gain_r: volume * pr,
-                clips,
+                output,
+                sends,
+                meter: tracks.len(),
+                live: track.kind == TrackKind::Instrument && live_target == Some(id.as_str()),
             });
         }
 
+        let mut meter_ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
+        meter_ids.push(MASTER_METER.into());
         Self {
             sample_rate,
+            buses: bus_order
+                .iter()
+                .map(|_| [vec![0.0; MAX_BLOCK], vec![0.0; MAX_BLOCK]])
+                .collect(),
             tracks,
+            master_inserts: compile_inserts(&project.master.inserts, sample_rate),
+            master_gain: db_to_gain(project.master.volume_db),
+            meters: Arc::new(Meters::new(meter_ids)),
             end_frame,
             clicks: click_segments(project, sample_rate),
+        }
+    }
+
+    /// Takes over the running effect and synth instances (and so their
+    /// tails and held notes) from `old` wherever the same insert or track
+    /// is still there, then applies this arrangement's parameters to them.
+    /// Runs on the audio thread: only pointer swaps and coefficient math.
+    pub fn adopt_state(&mut self, old: &mut Arrangement) {
+        for track in &mut self.tracks {
+            let Some(prev) = old.tracks.iter_mut().find(|t| t.id == track.id) else {
+                continue;
+            };
+            if let (Some(new), Some(running)) = (track.synth.as_mut(), prev.synth.as_mut()) {
+                std::mem::swap(new, running);
+                new.set_params(&track.synth_params);
+            }
+            if let Some(synth) = track.synth.as_mut() {
+                if !track.live {
+                    synth.release_live();
+                }
+            }
+            adopt_inserts(&mut track.inserts, &mut prev.inserts);
+        }
+        adopt_inserts(&mut self.master_inserts, &mut old.master_inserts);
+    }
+}
+
+fn adopt_inserts(new: &mut [RtInsert], old: &mut [RtInsert]) {
+    for ins in new {
+        let Some(prev) = old
+            .iter_mut()
+            .find(|o| o.id == ins.id && o.kind == ins.kind)
+        else {
+            continue;
+        };
+        if prev.fx.is_some() && ins.fx.is_some() {
+            std::mem::swap(&mut ins.fx, &mut prev.fx);
+            if let Some(fx) = ins.fx.as_mut() {
+                fx.set_params(&ins.params);
+                // Re-enabled after a bypass: don't replay a stale tail.
+                if prev.bypass && !ins.bypass {
+                    fx.reset();
+                }
+            }
         }
     }
 }
@@ -246,6 +591,10 @@ pub(crate) mod tests {
             mute: false,
             solo: false,
             clips: Default::default(),
+            output: None,
+            sends: Default::default(),
+            inserts: Default::default(),
+            instrument: None,
         };
         track.clips.insert(
             "c".into(),
@@ -272,7 +621,7 @@ pub(crate) mod tests {
     fn converts_ticks_to_frames() {
         // 120 BPM, 960 tpq: 960 ticks = 0.5 s = 500 frames at 1 kHz.
         let p = project_with_clip(960, 480, 96);
-        let a = Arrangement::compile(&p, &ramp_assets(1000, 1000), 1000);
+        let a = Arrangement::compile(&p, &ramp_assets(1000, 1000), 1000, None);
         let c = &a.tracks[0].clips[0];
         assert_eq!((c.start, c.len, c.src_offset), (500, 250, 50));
         assert_eq!(a.end_frame, 750);
@@ -282,12 +631,12 @@ pub(crate) mod tests {
     fn clamps_to_source_length_and_timeline_start() {
         // Clip asks for 2 s of a 1 s file.
         let p = project_with_clip(0, 3840, 0);
-        let a = Arrangement::compile(&p, &ramp_assets(1000, 1000), 1000);
+        let a = Arrangement::compile(&p, &ramp_assets(1000, 1000), 1000, None);
         assert_eq!(a.tracks[0].clips[0].len, 1000);
 
         // Starts 0.25 s before zero.
         let p = project_with_clip(-480, 960, 0);
-        let a = Arrangement::compile(&p, &ramp_assets(1000, 1000), 1000);
+        let a = Arrangement::compile(&p, &ramp_assets(1000, 1000), 1000, None);
         let c = &a.tracks[0].clips[0];
         assert_eq!((c.start, c.len, c.src_offset), (0, 250, 250));
     }
@@ -295,22 +644,26 @@ pub(crate) mod tests {
     #[test]
     fn skips_missing_assets_and_muted_or_unsoloed_tracks() {
         let p = project_with_clip(0, 960, 0);
-        assert!(Arrangement::compile(&p, &HashMap::new(), 1000).tracks[0]
-            .clips
-            .is_empty());
+        assert!(
+            Arrangement::compile(&p, &HashMap::new(), 1000, None).tracks[0]
+                .clips
+                .is_empty()
+        );
 
         let mut muted = p.clone();
         muted.tracks.get_mut("t").unwrap().mute = true;
-        assert!(Arrangement::compile(&muted, &ramp_assets(10, 1000), 1000)
-            .tracks
-            .is_empty());
+        assert!(
+            Arrangement::compile(&muted, &ramp_assets(10, 1000), 1000, None)
+                .tracks
+                .is_empty()
+        );
 
         let mut soloed = p.clone();
         let mut other = soloed.tracks["t"].clone();
         other.solo = true;
         other.clips.clear();
         soloed.tracks.insert("s".into(), other);
-        let a = Arrangement::compile(&soloed, &ramp_assets(10, 1000), 1000);
+        let a = Arrangement::compile(&soloed, &ramp_assets(10, 1000), 1000, None);
         assert_eq!(a.tracks.len(), 1);
         assert!(
             a.tracks[0].clips.is_empty(),

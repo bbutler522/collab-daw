@@ -372,8 +372,10 @@ fn write_samples(out: &mut impl Write, samples: &[f32]) -> io::Result<()> {
 pub fn read_raw(path: &std::path::Path) -> io::Result<Vec<f32>> {
     let bytes = std::fs::read(path)?;
     Ok(bytes
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| f32::from_le_bytes(b))
         .collect())
 }
 
