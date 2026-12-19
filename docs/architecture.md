@@ -399,6 +399,28 @@ plugin gets the transport (tempo, bar, beat, playing).
   otherwise a per-machine id. Only an author can edit or delete their
   comment, reply or message; anyone can resolve a comment.
 
+## Tempo changes and time-stretching (milestone 12)
+
+- The tempo map was always a list of points (`tick`, `bpm`, `timeSig`); the
+  UI now edits it: changes sit on bar lines (the metronome counts downbeats
+  from each change), and bar numbers follow time signature changes
+  (`TempoMap.meters` / `barAt` / `barStart`). Edits replace the whole array,
+  so two people changing tempo at once can both land; the map keeps one
+  point per tick.
+- Audio clips that don't follow the tempo keep their speed: a tempo edit
+  keeps each such clip's start tick and recomputes its length and offset in
+  ticks from its duration in seconds, in the same transaction.
+- `Clip.stretch = { bpm }` (schema 7) makes a clip follow the tempo: a clip
+  tick is a source tick at `bpm`, so the source position is linear in ticks.
+  The engine compiles a piecewise linear map from timeline frames to source
+  frames (one piece per tempo segment) and plays the clip through a
+  `daw_stretch::Stretcher` (Signalsmith Stretch, vendored with a small C
+  shim, built with `cc`, no bindgen). It streams in the audio thread with
+  buffers allocated up front; whenever the output isn't where it left off
+  (a seek, a loop, the first block) it seeks and runs through its output
+  latency so the next frame is exactly on the map. Running stretchers move
+  into each new arrangement (`adopt_state`) by clip id.
+
 ## Deliberately simple so far
 
 | Area | Now | Later |
@@ -406,7 +428,8 @@ plugin gets the transport (tempo, bar, beat, playing).
 | Resampling | Linear interpolation on import (export uses `rubato`) | `rubato` on import too |
 | File loading | Whole file decoded into memory | Disk thread streaming ahead of the playhead |
 | Engine updates | JSON snapshot per edit, local or remote | `yrs` replica following the document |
-| Tempo | One tempo for the song (the engine already handles tempo maps) | Tempo changes in the UI |
+| Tempo | Tempo and time signature changes on bar lines; steps, no ramps; the lanes' background grid assumes one time signature | Tempo ramps, changes mid-bar, tap tempo, tempo detection for imports |
+| Time-stretching | Per clip, live in the audio thread (a stretcher per playing clip); the source tempo is set by hand | Pre-rendered stretches for heavy sessions, warp markers, beat detection |
 | Asset cache | Grows without limit | LRU with a size cap, open projects pinned |
 | Input monitoring | None (monitor through your interface) | Software monitoring through the track's inserts |
 | Input sample rate | Must match the output's | Resample input, or choose one device rate for both |

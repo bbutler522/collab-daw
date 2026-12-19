@@ -4,14 +4,15 @@ A desktop digital audio workstation built for real-time collaboration: several
 people arranging, recording and mixing the same song at once, with every
 machine rendering the audio itself.
 
-**Status: milestone 11.** A timeline that imports, records, arranges and plays
+**Status: milestone 12.** A timeline that imports, records, arranges and plays
 audio and MIDI, a mixer with buses, sends, built-in effects and hosted
 CLAP/VST3 plugins, and named versions, all of which several people can edit
 live. People sign in, own their projects and invite others to edit or just
 listen, and can jam together in real time, export the song as a mix or stems, automate
 volume, pan, sends and any effect, synth or plugin parameter, mark
-sections and loop them, and talk it over in comments on the timeline and a
-project chat. See [docs/architecture.md](docs/architecture.md),
+sections and loop them, talk it over in comments on the timeline and a
+project chat, and change tempo and time signature mid-song with audio that
+stretches to follow. See [docs/architecture.md](docs/architecture.md),
 [docs/plugins.md](docs/plugins.md) and [docs/deployment.md](docs/deployment.md).
 Installers for macOS and Windows are built by the Release workflow; see
 [docs/releasing.md](docs/releasing.md).
@@ -175,6 +176,22 @@ Installers for macOS and Windows are built by the Release workflow; see
   shared project it uploads like any audio, so everyone gets the same
   reference mix, including collaborators without your plugins.
 
+### Tempo changes and time-stretching
+
+- The strip under the markers shows the tempo and time signature. Double-click
+  it to add a change at a bar; click a change to set its BPM and time
+  signature or remove it; drag it to another bar. The BPM box in the toolbar
+  edits the tempo where the playhead is. Bars, the metronome and count-in
+  follow the changes.
+- Audio plays at its own speed by default: when the tempo changes, the clip
+  stays where it starts and gets longer or shorter on the timeline.
+- Select an audio clip and turn on **⇿ Follow tempo** to have it stretch with
+  the tempo instead, keeping its pitch (Signalsmith Stretch). The clip
+  assumes it was played at the tempo where it starts; change **at … BPM**
+  if it was played at another (say, a 90 BPM loop in a 120 BPM song).
+  Stretching happens live while playing and in exports, frozen tracks and
+  bounces.
+
 ### Comments and chat
 
 - **C** (or **+ Comment**) starts a comment at the playhead, on the selected
@@ -235,6 +252,7 @@ crates/daw-plugin-ipc   Talking to plugin host processes; plugin scanning
 crates/daw-plugin-host  The plugin host binary (CLAP, and VST3 through a C++ shim)
 crates/daw-test-plugin  A tiny CLAP plugin the tests host
 crates/daw-jam       Live jamming: WebRTC peers, Opus, clock sync, playout timing
+crates/daw-stretch   Pitch-preserving time-stretching (vendored Signalsmith Stretch, MIT)
 apps/desktop         Tauri 2 app: React + TypeScript UI, Yjs document
   src/project        Yjs document, edit operations, undo, tempo map (TS)
   src/collab         Sync session, presence, asset sync

@@ -45,6 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             source: ClipSource::Audio {
                 asset_id: id.clone(),
             },
+            stretch: None,
         },
     );
     project.tracks.insert("track".into(), track);

@@ -12,18 +12,23 @@ use crate::renderer::MAX_BLOCK;
 use crate::AudioData;
 use daw_model::automation::{self, LaneTarget, AUTOMATION_FLOOR_DB};
 use daw_model::devices::{devices, ParamValues, MAX_PARAMS};
+use daw_model::TempoMap;
 use daw_model::{
     db_to_gain, instrument_slot, ordered_inserts, AutomationPoint, ClipSource, Id, Insert, Project,
     Track, TrackKind, PLUGIN_KIND,
 };
 use daw_plugin_ipc::{RtPlugin, ShmEvent, Transport, MAX_EVENTS};
+use daw_stretch::Stretcher;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct RtClip {
+    /// The clip's id (a frozen render's is empty), to carry a running
+    /// time-stretch over to the next arrangement.
+    pub id: Id,
     /// First timeline frame of the clip.
     pub start: u64,
     /// Number of frames the clip plays.
@@ -34,11 +39,58 @@ pub struct RtClip {
     /// Short fade in and out at the clip edges so cuts don't click.
     pub declick_frames: u64,
     pub audio: Arc<AudioData>,
+    /// Set when the clip follows the tempo: then `src_offset` is unused.
+    pub stretch: Option<RtStretch>,
 }
 
 impl RtClip {
     pub fn end(&self) -> u64 {
         self.start + self.len
+    }
+}
+
+/// A clip that follows the tempo: which source frame each timeline frame
+/// plays, and the stretcher that plays it there.
+#[derive(Debug)]
+pub struct RtStretch {
+    /// Piecewise linear, sorted by timeline frame: (timeline frame, source
+    /// frame, source frames per timeline frame).
+    pub map: Vec<(f64, f64, f64)>,
+    pub stretcher: Box<Stretcher>,
+}
+
+impl RtStretch {
+    /// The source position for timeline frame `frame`.
+    pub fn pos(map: &[(f64, f64, f64)], frame: f64) -> f64 {
+        let i = map.partition_point(|s| s.0 <= frame);
+        let (f0, s0, rate) = map[i.saturating_sub(1)];
+        s0 + (frame - f0) * rate
+    }
+
+    /// The map for a clip from `start_tick` to `end_tick`, `offset_ticks`
+    /// into a source played at `bpm`.
+    pub fn map_for(
+        tempo: &TempoMap,
+        start_tick: i64,
+        end_tick: i64,
+        offset_ticks: i64,
+        bpm: f64,
+        sample_rate: f64,
+    ) -> Vec<(f64, f64, f64)> {
+        let src_secs_per_tick = 60.0 / (bpm * tempo.ticks_per_quarter());
+        let src_frame =
+            |tick: i64| (tick - start_tick + offset_ticks) as f64 * src_secs_per_tick * sample_rate;
+        let mut map = Vec::new();
+        for (i, &(seg_tick, _, spt)) in tempo.segments().iter().enumerate() {
+            let next = tempo.segments().get(i + 1).map_or(i64::MAX, |s| s.0);
+            if next <= start_tick || seg_tick >= end_tick {
+                continue;
+            }
+            let tick = seg_tick.max(start_tick);
+            let frame = tempo.tick_to_seconds(tick) * sample_rate;
+            map.push((frame, src_frame(tick), src_secs_per_tick / spt));
+        }
+        map
     }
 }
 
@@ -775,16 +827,18 @@ impl Arrangement {
                 let len = audio.frames() as u64;
                 if len > 0 {
                     clips.push(RtClip {
+                        id: Id::new(),
                         start: 0,
                         len,
                         src_offset: 0,
                         gain: 1.0,
                         declick_frames: 0,
                         audio: Arc::clone(audio),
+                        stretch: None,
                     });
                 }
             }
-            for clip in track.clips.values() {
+            for (clip_id, clip) in &track.clips {
                 if clip.length_ticks <= 0 || track.kind == TrackKind::Bus || frozen_audio.is_some()
                 {
                     continue;
@@ -794,6 +848,40 @@ impl Arrangement {
                         let Some(audio) = assets.get(asset_id) else {
                             continue;
                         };
+                        if let Some(bpm) = clip.stretch.map(|s| s.bpm).filter(|b| *b > 0.0) {
+                            let map = RtStretch::map_for(
+                                &tempo,
+                                clip.start_tick,
+                                clip.end_tick(),
+                                clip.offset_ticks.max(0),
+                                bpm,
+                                sr,
+                            );
+                            let start = to_frame(clip.start_tick).max(0.0).round();
+                            let end = to_frame(clip.end_tick()).round();
+                            if map.is_empty() || end <= start {
+                                continue;
+                            }
+                            let len = (end - start) as u64;
+                            clips.push(RtClip {
+                                id: clip_id.clone(),
+                                start: start as u64,
+                                len,
+                                src_offset: 0,
+                                gain: db_to_gain(clip.gain_db),
+                                declick_frames: declick.min(len / 2),
+                                audio: Arc::clone(audio),
+                                stretch: Some(RtStretch {
+                                    map,
+                                    stretcher: Box::new(Stretcher::new(
+                                        audio.channels.len().min(2),
+                                        sample_rate,
+                                        MAX_BLOCK,
+                                    )),
+                                }),
+                            });
+                            continue;
+                        }
                         let start_secs = tempo.tick_to_seconds(clip.start_tick);
                         let end_secs = tempo.tick_to_seconds(clip.end_tick());
                         let offset_secs = clip.offset_ticks.max(0) as f64
@@ -815,12 +903,14 @@ impl Arrangement {
                         }
                         let len = len as u64;
                         clips.push(RtClip {
+                            id: clip_id.clone(),
                             start: start as u64,
                             len,
                             src_offset: src_offset as u64,
                             gain: db_to_gain(clip.gain_db),
                             declick_frames: declick.min(len / 2),
                             audio: Arc::clone(audio),
+                            stretch: None,
                         });
                     }
                     ClipSource::Midi { notes: clip_notes }
@@ -1048,6 +1138,26 @@ impl Arrangement {
                 }
             }
             adopt_inserts(&mut track.inserts, &mut prev.inserts);
+            // A time-stretch keeps streaming; it re-positions itself if the
+            // clip now maps differently.
+            for clip in &mut track.clips {
+                let Some(new) = clip.stretch.as_mut() else {
+                    continue;
+                };
+                let running = prev
+                    .clips
+                    .iter_mut()
+                    .find(|c| c.id == clip.id)
+                    .and_then(|c| c.stretch.as_mut());
+                if let Some(running) = running {
+                    if running.stretcher.channels() == new.stretcher.channels() {
+                        std::mem::swap(&mut new.stretcher, &mut running.stretcher);
+                        if running.map != new.map {
+                            new.stretcher.invalidate();
+                        }
+                    }
+                }
+            }
         }
         adopt_inserts(&mut self.master_inserts, &mut old.master_inserts);
     }
@@ -1120,6 +1230,7 @@ pub(crate) mod tests {
                 source: ClipSource::Audio {
                     asset_id: "a".into(),
                 },
+                stretch: None,
             },
         );
         p.tracks.insert("t".into(), track);

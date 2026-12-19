@@ -11,6 +11,7 @@ import {
   setLoopRange,
   updateMarker,
 } from "./doc";
+import { TempoMap } from "./tempo";
 import { nextMarker, nextMarkerName, previousMarker, sectionAround, sortedMarkers, validLoop } from "./markers";
 
 describe("markers and loop", () => {
@@ -68,8 +69,9 @@ describe("markers and loop", () => {
     expect(nextMarker(p, 7680)).toBeUndefined();
     expect(previousMarker(p, 3840)?.[1].name).toBe("A");
     expect(previousMarker(p, 3900, 120)?.[1].name).toBe("A");
-    expect(sectionAround(p, 5000, 3840)).toEqual({ startTick: 3840, endTick: 7680 });
-    expect(sectionAround(p, 9000, 3840)).toEqual({ startTick: 7680, endTick: 11520 });
+    const tempo = new TempoMap(960, [{ tick: 0, bpm: 120, timeSig: [4, 4] }]);
+    expect(sectionAround(p, 5000, tempo)).toEqual({ startTick: 3840, endTick: 7680 });
+    expect(sectionAround(p, 9000, tempo)).toEqual({ startTick: 7680, endTick: 11520 });
     expect(nextMarkerName(p)).toBe("Marker 2");
     expect(validLoop({ ...p, loop: { startTick: 10, endTick: 5 } })).toBeUndefined();
   });

@@ -69,8 +69,8 @@ export function ExportPanel(p: Props) {
   const formats = sampleFormatsFor(s.fileFormat);
   const sampleFormat = formats.includes(s.sampleFormat) ? s.sampleFormat : "int24";
   const empty = songEndTick(p.project) <= 0;
-  const perBar = p.tempo.ticksPerBar();
-  const endBar = Math.max(1, Math.ceil(songEndTick(p.project) / perBar));
+  const end = songEndTick(p.project);
+  const endBar = Math.max(1, p.tempo.barAt(Math.max(0, end - 1)).bar + 1);
 
   const run = async () => {
     setError(null);

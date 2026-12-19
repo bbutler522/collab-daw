@@ -67,21 +67,92 @@ export class TempoMap {
   }
 
   ticksPerBar(tick = 0): number {
-    const [num, den] = this.segmentForTick(tick).timeSig;
-    return (this.ticksPerQuarter * 4 * num) / den;
+    return this.meterAt(tick).ticksPerBar;
   }
 
-  /** "bar.beat.tick", 1-based, assuming one time signature (milestone 1). */
-  formatBarsBeats(tick: number): string {
-    const [, den] = this.segments[0].timeSig;
-    const ticksPerBeat = (this.ticksPerQuarter * 4) / den;
-    const perBar = this.ticksPerBar();
-    const t = Math.max(0, Math.floor(tick));
-    const bar = Math.floor(t / perBar) + 1;
-    const beat = Math.floor((t % perBar) / ticksPerBeat) + 1;
-    const sub = Math.floor(t % ticksPerBeat);
-    return `${bar}.${beat}.${String(sub).padStart(3, "0")}`;
+  /**
+   * Where the time signature changes, with each change's first bar number
+   * (0-based). A change that isn't on a bar line starts a new bar anyway.
+   */
+  get meters(): Meter[] {
+    if (this.meterCache) return this.meterCache;
+    const out: Meter[] = [];
+    for (const s of this.segments) {
+      const [num, den] = s.timeSig;
+      const ticksPerBar = (this.ticksPerQuarter * 4 * Math.max(1, num)) / Math.max(1, den);
+      const prev = out[out.length - 1];
+      if (prev && prev.ticksPerBar === ticksPerBar && prev.timeSig[0] === num && prev.timeSig[1] === den) continue;
+      const bar = prev ? prev.bar + Math.ceil((s.tick - prev.tick) / prev.ticksPerBar - 1e-9) : 0;
+      out.push({ tick: s.tick, bar, ticksPerBar, timeSig: [num, den] });
+    }
+    this.meterCache = out;
+    return out;
   }
+
+  private meterCache: Meter[] | null = null;
+
+  private meterAt(tick: number): Meter {
+    const ms = this.meters;
+    let m = ms[0];
+    for (const x of ms) {
+      if (x.tick <= tick) m = x;
+      else break;
+    }
+    return m;
+  }
+
+  /** The 0-based bar `tick` is in, and where that bar starts. */
+  barAt(tick: number): { bar: number; start: number; ticksPerBar: number; timeSig: [number, number] } {
+    const m = this.meterAt(tick);
+    const n = Math.floor(Math.max(0, tick - m.tick) / m.ticksPerBar);
+    return { bar: m.bar + n, start: m.tick + n * m.ticksPerBar, ticksPerBar: m.ticksPerBar, timeSig: m.timeSig };
+  }
+
+  /** The tick where 0-based bar `bar` starts. */
+  barStart(bar: number): number {
+    const ms = this.meters;
+    let m = ms[0];
+    for (const x of ms) {
+      if (x.bar <= bar) m = x;
+      else break;
+    }
+    return m.tick + (bar - m.bar) * m.ticksPerBar;
+  }
+
+  /** The nearest bar line to `tick`. */
+  nearestBar(tick: number): number {
+    const b = this.barAt(tick);
+    const next = this.barStart(b.bar + 1);
+    return tick - b.start <= next - tick ? b.start : next;
+  }
+
+  /** "bar.beat.tick", 1-based, following time signature changes. */
+  formatBarsBeats(tick: number): string {
+    const t = Math.max(0, Math.floor(tick));
+    const b = this.barAt(t);
+    const ticksPerBeat = (this.ticksPerQuarter * 4) / Math.max(1, b.timeSig[1]);
+    const into = t - b.start;
+    const beat = Math.floor(into / ticksPerBeat) + 1;
+    const sub = Math.floor(into % ticksPerBeat);
+    return `${b.bar + 1}.${beat}.${String(sub).padStart(3, "0")}`;
+  }
+
+  /** The tempo points as given, sorted (what the document holds). */
+  get points(): TempoPoint[] {
+    return this.segments.map((s) => ({
+      tick: s.tick,
+      bpm: 60 / (s.secsPerTick * this.ticksPerQuarter),
+      timeSig: s.timeSig,
+    }));
+  }
+}
+
+export interface Meter {
+  tick: number;
+  /** 0-based bar number of the first bar in this meter. */
+  bar: number;
+  ticksPerBar: number;
+  timeSig: [number, number];
 }
 
 export function formatSeconds(secs: number): string {

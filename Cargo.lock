@@ -1097,6 +1097,7 @@ dependencies = [
  "cpal",
  "daw-model",
  "daw-plugin-ipc",
+ "daw-stretch",
  "daw-test-plugin",
  "flacenc",
  "log",
@@ -1162,6 +1163,13 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "daw-stretch"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

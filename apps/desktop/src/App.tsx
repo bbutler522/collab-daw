@@ -40,7 +40,7 @@ import {
   removeClip,
   setAssetPeaksKey,
   setProjectName,
-  setTempo,
+  setTempoAt,
   splitClip,
   versionProject,
   versionsJSON,
@@ -803,6 +803,11 @@ export default function App() {
     [doc, tempo, transport.seconds, snapEnabled, view, flash, rememberAudio, assetSync],
   );
 
+  // Dev builds let scripted end-to-end checks import without the file dialog.
+  useEffect(() => {
+    if (import.meta.env.DEV) (window as unknown as { __collabDawImport?: typeof importFiles }).__collabDawImport = importFiles;
+  }, [importFiles]);
+
   /** A bounced mix goes on a new muted track, so it doesn't double the mix. */
   const placeBounce = useCallback(
     (b: BouncedMix, range: RangeRequest) => {
@@ -1213,7 +1218,7 @@ export default function App() {
         canImport={engine.native}
         onPlayPause={playPause}
         onReturnToStart={() => seek(0)}
-        onTempo={(bpm) => setTempo(doc, bpm)}
+        onTempo={(bpm) => setTempoAt(doc, tempo.secondsToTick(transport.seconds), bpm)}
         canUndo={canUndo}
         canRedo={canRedo}
         onUndo={() => undo?.undo()}

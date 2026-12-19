@@ -80,6 +80,12 @@ impl TempoMap {
         t0 as f64 + (secs - s0) / spt
     }
 
+    /// The constant-tempo stretches: (start tick, start seconds, seconds per
+    /// tick), sorted.
+    pub fn segments(&self) -> &[(i64, f64, f64)] {
+        &self.segments
+    }
+
     /// Seconds per tick at `tick`.
     pub fn seconds_per_tick_at(&self, tick: i64) -> f64 {
         self.segment_for_tick(tick).2

@@ -52,7 +52,7 @@ describe("project doc", () => {
   it("produces the JSON shape the engine expects", () => {
     const { doc, t1, c } = setup();
     const json = docToJSON(doc);
-    expect(json.meta).toEqual({ name: "Song", ticksPerQuarter: 960, schemaVersion: 6 });
+    expect(json.meta).toEqual({ name: "Song", ticksPerQuarter: 960, schemaVersion: 7 });
     expect(json.tempoMap).toEqual([{ tick: 0, bpm: 120, timeSig: [4, 4] }]);
     expect(json.assets.abc).toEqual(asset);
     expect(json.tracks[t1]).toMatchObject({ name: "Track 1", kind: "audio", order: 1 });
@@ -139,7 +139,7 @@ describe("project doc", () => {
     v1.assets.abc = { ...asset, storageKey: "/Users/ana/Music/kick.wav" };
     const { doc: loaded, legacyPaths } = docFromJSON(v1);
     const json = docToJSON(loaded);
-    expect(json.meta.schemaVersion).toBe(6);
+    expect(json.meta.schemaVersion).toBe(7);
     expect(json.assets.abc.storageKey).toBe("assets/abc");
     expect(legacyPaths.get("abc")).toBe("/Users/ana/Music/kick.wav");
     // The caller's snapshot is not modified.

@@ -46,10 +46,11 @@ const meterFill = (peak: number) => {
 };
 
 export function Toolbar(p: Props) {
-  const bpm = p.tempo.bpmAt(0);
+  const tick = p.tempo.secondsToTick(p.transport.seconds);
+  // The tempo where the playhead is; editing it changes that stretch.
+  const bpm = p.tempo.bpmAt(tick);
   const [bpmText, setBpmText] = useState(String(bpm));
   useEffect(() => setBpmText(String(Math.round(bpm * 100) / 100)), [bpm]);
-  const tick = p.tempo.secondsToTick(p.transport.seconds);
 
   // Meter with a short hold so peaks are readable.
   const [meter, setMeter] = useState({ l: 0, r: 0 });
@@ -114,7 +115,7 @@ export function Toolbar(p: Props) {
           <div className="bars">{p.tempo.formatBarsBeats(tick)}</div>
           <div className="secs">{formatSeconds(p.transport.seconds)}</div>
         </div>
-        <label className="bpm" title="Tempo">
+        <label className="bpm" title={p.tempo.segments.length > 1 ? "Tempo at the playhead (tempo changes are in the strip above the ruler)" : "Tempo"}>
           <input
             value={bpmText}
             onChange={(e) => setBpmText(e.target.value)}

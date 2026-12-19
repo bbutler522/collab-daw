@@ -157,7 +157,7 @@ export function MarkerBar(p: Props) {
       onDoubleClick={(e) => {
         if (p.readOnly || e.target !== e.currentTarget) return;
         const t = tickAt(e.clientX, true);
-        const s = sectionAround(p.project, t, p.tempo.ticksPerBar());
+        const s = sectionAround(p.project, t, p.tempo);
         setLoopRange(p.doc, s.startTick, s.endTick);
       }}
       title={p.readOnly ? undefined : "Drag to set the loop range · double-click to loop this section"}

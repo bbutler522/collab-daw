@@ -1058,3 +1058,70 @@ button.small { padding: 1px 8px; font-size: 11px; }
 .chat-msg .unsend { margin-left: 8px; font-size: 10px; visibility: hidden; }
 .chat-msg:hover .unsend { visibility: visible; }
 .notes-offline { padding: 6px 0; }
+
+/* ------------------------------------------------- tempo and stretching */
+
+.tempo-bar {
+  position: relative;
+  background: #0f1522;
+  border-bottom: 1px solid var(--border);
+  cursor: copy;
+}
+.tempo-point {
+  position: absolute;
+  top: 1px;
+  height: 15px;
+  padding: 0 5px 0 4px;
+  border-left: 2px solid #a78bfa;
+  background: #241b3d;
+  color: #ddd6fe;
+  font-size: 10px;
+  line-height: 15px;
+  white-space: nowrap;
+  border-radius: 0 3px 3px 0;
+  cursor: pointer;
+  user-select: none;
+}
+.tempo-point.open { background: #3b2a66; }
+.tempo-editor {
+  position: absolute;
+  top: 17px;
+  z-index: 10;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 6px 8px;
+  background: var(--panel-2);
+  border: 1px solid #a78bfa;
+  border-radius: 6px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.5);
+  font-size: 12px;
+  cursor: default;
+}
+.tempo-editor label { display: flex; align-items: center; gap: 4px; }
+.tempo-editor input { width: 64px; }
+.tempo-editor input[aria-label="Beats per bar"] { width: 44px; }
+.tempo-editor button { padding: 2px 8px; font-size: 11px; }
+.clip-tools {
+  position: absolute;
+  top: 18px;
+  left: 4px;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  font-size: 11px;
+  z-index: 2;
+  cursor: default;
+}
+.clip-tools .toggle.stretch { width: auto; padding: 0 6px; height: 20px; font-weight: 600; }
+.clip-tools .toggle.stretch.on { background: #3b0764; border-color: #a855f7; color: #f3e8ff; }
+.clip-tools label {
+  display: flex;
+  gap: 3px;
+  align-items: center;
+  background: rgba(11, 15, 23, 0.8);
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+.clip-tools input { width: 54px; height: 18px; font-size: 11px; padding: 0 3px; }
+.stretch-badge { color: #d8b4fe; font-weight: 700; }

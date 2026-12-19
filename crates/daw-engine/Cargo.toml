@@ -15,6 +15,7 @@ device = ["dep:cpal", "dep:midir"]
 [dependencies]
 daw-model.workspace = true
 daw-plugin-ipc.workspace = true
+daw-stretch.workspace = true
 thiserror.workspace = true
 log.workspace = true
 serde.workspace = true
