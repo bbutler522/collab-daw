@@ -6,6 +6,7 @@
 
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import type { JamNative } from "../collab/jam";
 import type { Asset, Note, Peaks, PluginFormat, ProjectJSON } from "../project/types";
 
 export interface TransportState {
@@ -199,7 +200,7 @@ export interface FrozenTrack extends LoadedAudio {
   throughInsert: string | null;
 }
 
-export interface EngineBridge {
+export interface EngineBridge extends JamNative {
   readonly native: boolean;
   audioInfo(): Promise<AudioInfo>;
   /** Copies a file into the asset cache and decodes it. */
@@ -314,6 +315,16 @@ const tauriBridge: EngineBridge = {
   onPluginSummary: (cb) => subscribe("plugin-summary", cb),
   onPluginList: (cb) => subscribe("plugin-list", cb),
   onPluginScan: (cb) => subscribe<{ path: string }>("plugin-scan", (p) => cb(p.path)),
+  jamStart: (config) => invoke("jam_start", { config }),
+  jamStop: () => invoke("jam_stop"),
+  jamOffer: (peer) => invoke("jam_offer", { peer }),
+  jamAnswer: (peer, offer) => invoke("jam_answer", { peer, offer }),
+  jamAccept: (peerId, answer) => invoke("jam_accept", { peerId, answer }),
+  jamRemove: (peerId) => invoke("jam_remove", { peerId }),
+  jamSettings: (settings) => invoke("jam_settings", { settings }),
+  jamPlay: (seconds) => invoke("jam_play", { seconds }),
+  jamPause: () => invoke("jam_pause"),
+  jamStats: () => invoke("jam_stats"),
 };
 
 function browserBridge(): EngineBridge {
@@ -376,6 +387,16 @@ function browserBridge(): EngineBridge {
     onPluginSummary: () => () => {},
     onPluginList: () => () => {},
     onPluginScan: () => () => {},
+    jamStart: () => Promise.reject(new Error("Jamming needs the desktop app")),
+    jamStop: async () => {},
+    jamOffer: unavailable,
+    jamAnswer: unavailable,
+    jamAccept: unavailable,
+    jamRemove: async () => {},
+    jamSettings: async () => {},
+    jamPlay: unavailable,
+    jamPause: unavailable,
+    jamStats: async () => null,
   };
 }
 

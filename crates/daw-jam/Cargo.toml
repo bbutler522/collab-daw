@@ -1,0 +1,22 @@
+[package]
+name = "daw-jam"
+description = "Live jamming: low-latency audio between collaborators over WebRTC."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+daw-engine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+log.workspace = true
+webrtc = "0.21"
+opus = "0.4"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }
+async-trait = "0.1"
+bytes = "1"
+
+[dev-dependencies]
+rtrb = "0.4"

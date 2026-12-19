@@ -11,6 +11,7 @@
 //! the control side knows which input frame lines up with which timeline
 //! frame (see [`crate::recording`] for the latency maths).
 
+use crate::jam_io::{DeviceClock, FrameRing};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -22,7 +23,7 @@ const RING_SECONDS: usize = 4;
 
 /// Input state shared between the input callback, the renderer and the
 /// control side. Lives as long as the engine, across device changes.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct InputShared {
     /// Total frames delivered by input callbacks since the engine started.
     pub captured_frames: AtomicU64,
@@ -35,6 +36,21 @@ pub struct InputShared {
     peak_r: AtomicU32,
     /// Whether an input stream is running.
     pub active: AtomicBool,
+    /// While jamming, every captured frame is also copied here (by captured
+    /// frame index) for the jam session to send.
+    pub(crate) jam_tap: Arc<FrameRing>,
+    /// When each input callback ran, against [`InputShared::captured_frames`].
+    pub(crate) jam_clock: Arc<DeviceClock>,
+    pub(crate) jam_active: AtomicBool,
+}
+
+impl std::fmt::Debug for InputShared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InputShared")
+            .field("captured_frames", &self.captured_frames)
+            .field("active", &self.active)
+            .finish_non_exhaustive()
+    }
 }
 
 impl InputShared {
@@ -104,6 +120,11 @@ impl InputFeed {
             pr = pr.max(frame[self.channels.min(2) - 1].abs());
         }
         let s = &self.shared;
+        if s.jam_active.load(Ordering::Relaxed) {
+            let first = s.captured_frames.load(Ordering::Relaxed);
+            s.jam_tap.write_interleaved(first, samples, self.channels);
+            s.jam_clock.publish(first + frames as u64);
+        }
         s.peak_l.fetch_max(pl.to_bits(), Ordering::Relaxed);
         s.peak_r.fetch_max(pr.to_bits(), Ordering::Relaxed);
         s.latency_frames.store(latency_frames, Ordering::Relaxed);

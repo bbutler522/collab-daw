@@ -7,6 +7,7 @@ members = [
     "crates/daw-plugin-ipc",
     "crates/daw-plugin-host",
     "crates/daw-test-plugin",
+    "crates/daw-jam",
     "apps/desktop/src-tauri",
 ]
 
@@ -21,6 +22,7 @@ daw-model = { path = "crates/daw-model" }
 daw-engine = { path = "crates/daw-engine" }
 daw-assets = { path = "crates/daw-assets" }
 daw-plugin-ipc = { path = "crates/daw-plugin-ipc" }
+daw-jam = { path = "crates/daw-jam" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
