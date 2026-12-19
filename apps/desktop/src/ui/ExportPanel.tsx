@@ -17,6 +17,7 @@ import {
   songEndTick,
   stemTracks,
 } from "../project/export";
+import { validLoop } from "../project/markers";
 import type { TempoMap } from "../project/tempo";
 import type { Id, ProjectJSON } from "../project/types";
 
@@ -100,7 +101,7 @@ export function ExportPanel(p: Props) {
         stemsDir,
         stems: wantsStems ? chosenStems : [],
         masterFxOnStems: s.masterFxOnStems,
-        range: rangeFor(s, p.tempo),
+        range: rangeFor(s, p.tempo, validLoop(p.project)),
         fileFormat: s.fileFormat,
         sampleFormat,
         sampleRate: s.sampleRate || null,
@@ -118,7 +119,7 @@ export function ExportPanel(p: Props) {
   const bounce = async () => {
     setError(null);
     setResult(null);
-    const range = rangeFor(s, p.tempo);
+    const range = rangeFor(s, p.tempo, validLoop(p.project));
     const n = Object.values(p.project.tracks).filter((t) => t.name.startsWith("Mix bounce")).length + 1;
     setProgress({ label: "Bounce", fraction: 0 });
     setRunning(true);
@@ -189,6 +190,9 @@ export function ExportPanel(p: Props) {
             <select value={s.range} onChange={(e) => update({ range: e.target.value as ExportSettings["range"] })}>
               <option value="song">Whole song, with tails</option>
               <option value="bars">Bars…</option>
+              <option value="loop" disabled={!validLoop(p.project)}>
+                Loop range{validLoop(p.project) ? "" : " (none set)"}
+              </option>
             </select>
           </label>
           {s.range === "bars" && (

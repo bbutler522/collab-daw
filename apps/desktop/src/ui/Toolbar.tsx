@@ -26,6 +26,10 @@ interface Props {
   onZoom(px: number): void;
   following: boolean;
   onFollow(on: boolean): void;
+  /** Whether playback loops over the loop range (this person's choice). */
+  looping: boolean;
+  onLooping(on: boolean): void;
+  hasLoopRange: boolean;
   /** Sharing controls and who else is here. */
   collab?: React.ReactNode;
   /** Record button, metronome and input setup. */
@@ -92,6 +96,19 @@ export function Toolbar(p: Props) {
           aria-label={p.transport.playing || p.transport.countingIn ? "Pause" : "Play"}
         >
           {p.transport.playing || p.transport.countingIn ? "⏸" : "▶"}
+        </button>
+        <button
+          className={`toggle loop${p.looping ? " on" : ""}`}
+          onClick={() => p.onLooping(!p.looping)}
+          title={
+            p.hasLoopRange
+              ? "Loop playback over the loop range (L)"
+              : "Loop (L): drag in the strip above the ruler to set a range, or double-click there to loop a section"
+          }
+          aria-pressed={p.looping}
+          aria-label="Loop"
+        >
+          ⟳
         </button>
         <div className="clock">
           <div className="bars">{p.tempo.formatBarsBeats(tick)}</div>

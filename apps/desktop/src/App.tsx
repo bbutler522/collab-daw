@@ -26,6 +26,7 @@ import {
   ReadOnlyError,
   addAsset,
   addClip,
+  addMarker,
   addMidiTakes,
   addTakes,
   addTrack,
@@ -54,6 +55,7 @@ import {
   ownerKey,
 } from "./project/automation";
 import type { RangeRequest } from "./project/export";
+import { nextMarker, nextMarkerName, previousMarker, validLoop } from "./project/markers";
 import { useProjectDoc } from "./project/useProject";
 import type { Id, Peaks, ProjectJSON, TrackKind, Version } from "./project/types";
 import { assetSeconds } from "./project/types";
@@ -147,6 +149,7 @@ export default function App() {
   const [pxPerQuarter, setPxPerQuarter] = useState(48);
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [following, setFollowing] = useState(true);
+  const [looping, setLooping] = useState(false);
   const [selection, setSelection] = useState<Selection | null>(null);
   const [peaks, setPeaks] = useState<Map<Id, Peaks>>(new Map());
   const [legacyPaths, setLegacyPaths] = useState<Map<Id, string>>(new Map());
@@ -441,6 +444,12 @@ export default function App() {
     void engine.setMetronome(recordSettings.metronome, recordSettings.metronomeVolume);
   }, [recordSettings.metronome, recordSettings.metronomeVolume]);
 
+  // The range is in the project (the engine gets it with every update);
+  // whether to loop is this person's.
+  useEffect(() => {
+    void engine.setLooping(looping);
+  }, [looping]);
+
   // Arms for deleted tracks go away.
   useEffect(() => {
     if ([...armed.keys()].some((id) => !project.tracks[id])) {
@@ -642,6 +651,30 @@ export default function App() {
   const seek = useCallback((secs: number) => {
     engine.seek(Math.max(0, secs)).catch(() => {});
   }, []);
+
+  // -------------------------------------------------------------- markers
+
+  const addMarkerAtPlayhead = useCallback(() => {
+    const tick = Math.round(tempo.secondsToTick(transport.seconds));
+    if (Object.values(project.markers ?? {}).some((m) => Math.abs(m.tick - tick) < 10)) {
+      flash("There's already a marker here.");
+      return;
+    }
+    addMarker(doc, tick, nextMarkerName(project));
+  }, [doc, project, tempo, transport.seconds, flash]);
+
+  /** Jumps to the next (1) or previous (-1) marker, or the start. */
+  const jumpToMarker = useCallback(
+    (dir: 1 | -1) => {
+      const tick = tempo.secondsToTick(transport.seconds);
+      // While playing, "previous" just after a marker goes to the one before.
+      const slack = transport.playing ? project.meta.ticksPerQuarter / 2 : 1;
+      const m = dir > 0 ? nextMarker(project, tick) : previousMarker(project, tick, slack);
+      if (m) seek(tempo.tickToSeconds(m[1].tick));
+      else if (dir < 0) seek(0);
+    },
+    [project, tempo, transport.seconds, transport.playing, seek],
+  );
 
   // --------------------------------------------------------------- import
 
@@ -1035,6 +1068,15 @@ export default function App() {
         if (!splitClip(doc, selection.trackId, selection.clipId, at)) {
           flash("Move the playhead inside the selected clip to split it.");
         }
+      } else if (key === "m" && !mod && !isDocReadOnly(doc)) {
+        e.preventDefault();
+        addMarkerAtPlayhead();
+      } else if (key === "l" && !mod) {
+        e.preventDefault();
+        setLooping((on) => !on);
+      } else if ((key === "," || key === ".") && !mod) {
+        e.preventDefault();
+        jumpToMarker(key === "." ? 1 : -1);
       } else if (key === "=" || key === "+") {
         zoomBy(1.25);
       } else if (key === "-") {
@@ -1056,6 +1098,8 @@ export default function App() {
     transport.seconds,
     zoomBy,
     flash,
+    addMarkerAtPlayhead,
+    jumpToMarker,
   ]);
 
   // ---------------------------------------------------------------- render
@@ -1092,6 +1136,9 @@ export default function App() {
         onZoom={setPxPerQuarter}
         following={following}
         onFollow={setFollowing}
+        looping={looping}
+        onLooping={setLooping}
+        hasLoopRange={validLoop(project) !== undefined}
         exporter={
           <ExportPanel
             project={project}
@@ -1182,6 +1229,8 @@ export default function App() {
         writeLanes={writeLanes}
         onWriteLane={setWriteLane}
         readOnly={isDocReadOnly(doc)}
+        looping={looping}
+        onAddMarker={addMarkerAtPlayhead}
       />
       <section className={`bottom-panel${bottomTab ? " open" : ""}`}>
         <div className="bottom-tabs" role="tablist">
@@ -1251,7 +1300,7 @@ export default function App() {
       <footer className="statusbar">
         <span className={audioInfo?.device ? "ok" : "warn"}>{status}</span>
         <span className="hint">
-          Space play · R record · S split · ⌘/Ctrl+D duplicate · Del delete · Alt-drag to bypass snap
+          Space play · R record · S split · M marker · , . jump · L loop · ⌘/Ctrl+D duplicate · Del delete · Alt-drag to bypass snap
         </span>
         {busy && <span className="busy">{busy}</span>}
         {waitingCount > 0 && <span className="busy">Fetching {waitingCount} audio file(s)…</span>}

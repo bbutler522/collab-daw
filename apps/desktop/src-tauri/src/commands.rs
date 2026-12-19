@@ -226,6 +226,12 @@ pub fn set_metronome(state: State<'_, AppState>, enabled: bool, volume: f32) -> 
         .map_err(err)
 }
 
+/// Loops playback over the project's loop range, or stops looping.
+#[tauri::command]
+pub fn set_looping(state: State<'_, AppState>, on: bool) -> CmdResult<()> {
+    state.engine().set_looping(on).map_err(err)
+}
+
 /// Starts recording at the playhead, after `count_in_bars` of clicks if
 /// the transport is stopped: audio from the open input onto `targets`, and
 /// live MIDI onto the instrument tracks in `midi_targets`. `offset_ms` is
