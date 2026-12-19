@@ -87,9 +87,11 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: server/package-lock.json
+      # Pinned: "latest" asks the GitHub API for the newest release, and
+      # unauthenticated runners hit its rate limit.
       - uses: supabase/setup-cli@v1
         with:
-          version: latest
+          version: 3.7.0
       - name: Postgres with the migrations
         working-directory: .
         run: supabase db start
