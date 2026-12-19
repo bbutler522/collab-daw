@@ -21,6 +21,8 @@ interface Props {
   looping: boolean;
   onSeekTick(tick: number): void;
   readOnly: boolean;
+  /** Comment pins for the whole song. */
+  children?: React.ReactNode;
 }
 
 type Drag =
@@ -178,6 +180,7 @@ export function MarkerBar(p: Props) {
           <div className="loop-edge right" />
         </div>
       )}
+      {p.children}
       {sortedMarkers(p.project).map(([id, m]) => {
         const tick = drag?.kind === "marker" && drag.id === id ? drag.tick : m.tick;
         const x = tickToPx(p.view, tick);

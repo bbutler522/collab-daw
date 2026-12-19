@@ -4,13 +4,14 @@ A desktop digital audio workstation built for real-time collaboration: several
 people arranging, recording and mixing the same song at once, with every
 machine rendering the audio itself.
 
-**Status: milestone 10.** A timeline that imports, records, arranges and plays
+**Status: milestone 11.** A timeline that imports, records, arranges and plays
 audio and MIDI, a mixer with buses, sends, built-in effects and hosted
 CLAP/VST3 plugins, and named versions, all of which several people can edit
 live. People sign in, own their projects and invite others to edit or just
 listen, and can jam together in real time, export the song as a mix or stems, automate
-volume, pan, sends and any effect, synth or plugin parameter, and mark
-sections and loop them. See [docs/architecture.md](docs/architecture.md),
+volume, pan, sends and any effect, synth or plugin parameter, mark
+sections and loop them, and talk it over in comments on the timeline and a
+project chat. See [docs/architecture.md](docs/architecture.md),
 [docs/plugins.md](docs/plugins.md) and [docs/deployment.md](docs/deployment.md).
 Installers for macOS and Windows are built by the Release workflow; see
 [docs/releasing.md](docs/releasing.md).
@@ -121,7 +122,8 @@ Installers for macOS and Windows are built by the Release workflow; see
   effect within seconds, even for people who are connected. Others can
   leave a project.
 - **View only**: viewers hear and see everything live, with presence, but
-  the app and the server refuse their edits.
+  the app and the server refuse their edits. They can still comment and
+  chat.
 - Every edit (tracks, clips, notes, mixer, effect knobs, versions, tempo,
   names) shows up for everyone live. Edits to different things never conflict; the same fader moved by
   two people ends wherever the last move left it.
@@ -172,6 +174,21 @@ Installers for macOS and Windows are built by the Release workflow; see
 - **Bounce to track** renders the mix (or the bars) onto a new muted track. In a
   shared project it uploads like any audio, so everyone gets the same
   reference mix, including collaborators without your plugins.
+
+### Comments and chat
+
+- **C** (or **+ Comment**) starts a comment at the playhead, on the selected
+  track or the whole song. Comments show as pins in the author's color on
+  the track (or above the ruler for the whole song); click one to open it
+  in the **Comments** tab, where anyone can reply and resolve, and authors
+  can edit or delete their own. Resolved comments are hidden unless you ask.
+- **Chat** is one conversation per project, with an unread count on its
+  tab. Unsend removes your own message for everyone.
+- Both are saved with the project (in the shared document, or in the
+  `.cdaw` file), but they aren't part of undo or versions.
+- Viewers can comment and chat too: their connection can't write the
+  document, so the app sends these edits to the sync server, which checks
+  them and applies them under the viewer's account.
 
 ### Markers and looping
 

@@ -27,7 +27,7 @@ expiry, then looks up the user's role in that project:
 | --- | --- | --- | --- | --- |
 | owner | read and write | yes | yes | yes |
 | editor | read and write | yes | yes | yes |
-| viewer | read only (updates dropped) | yes | yes | no |
+| viewer | read only (updates dropped), except comments and chat | yes | yes | no |
 | anyone else | refused | | | |
 
 Open connections are re-checked every `ACCESS_RECHECK_MS`: someone removed
@@ -87,6 +87,18 @@ owners and editors play, viewers listen. Clients never assert their own
 role. A removed member's socket closes, which takes them out of the jam.
 Joining also hands out the STUN servers and, if configured, short-lived
 TURN credentials in coturn's REST format.
+
+## Comments and chat from viewers
+
+A viewer's document updates are dropped, so their comments and chat
+messages arrive as stateless messages instead (`{ notes: <edit>, name,
+color }`, see `src/notes.ts`). The server checks the edit
+(`src/noteOps.ts`, the same file as the app's
+`apps/desktop/src/project/noteOps.ts`), stamps the author with the
+connection's user id, and applies it to the document, so it syncs and
+persists like any other change. Only an author can edit or delete their
+words; anyone can resolve a comment. Refused edits get
+`{ notes: "refused" }` back.
 
 ## Asset API
 
