@@ -12,7 +12,7 @@ export const TICKS_PER_QUARTER = 960;
  *    (`Track.freeze`). Also optional fields only.
  * 5: automation (`Track.automation`, `Master.automation`). Optional.
  */
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 
 export type Id = string;
 
@@ -57,6 +57,12 @@ export interface Clip {
   offsetTicks: number;
   gainDb: number;
   source: ClipSource;
+  /**
+   * Audio only (schema 7): follow the song's tempo, time-stretched at the
+   * same pitch. `bpm` is the tempo the audio was played at; then a tick of
+   * the clip (and of `offsetTicks`) is a tick at that tempo in the source.
+   */
+  stretch?: { bpm: number };
 }
 
 export type TrackKind = "audio" | "instrument" | "bus";

@@ -2,7 +2,7 @@
 
 use crate::arrangement::{
     automated_gain, for_each_beat, transport_at, Arrangement, ClickSegment, ParamRef, RtClip,
-    RtInsert, RtKind, RtParamAuto, RtTrack,
+    RtInsert, RtKind, RtParamAuto, RtStretch, RtTrack,
 };
 use crate::input::InputShared;
 use crate::jam_io::{DeviceClock, FrameRing, JamFlags, PlayoutRing, ScheduledStart};
@@ -662,11 +662,15 @@ impl Renderer {
 
             if playing {
                 // Clips are sorted by start; stop once they begin after this block.
-                for clip in track.clips.iter().take_while(|c| c.start < block_end) {
+                for clip in track.clips.iter_mut().take_while(|c| c.start < block_end) {
                     if clip.end() <= block_start {
                         continue;
                     }
-                    mix_clip(clip, block_start, left, right);
+                    if clip.stretch.is_some() {
+                        mix_stretched(clip, block_start, left, right);
+                    } else {
+                        mix_clip(clip, block_start, left, right);
+                    }
                     active = true;
                 }
             }
@@ -973,6 +977,39 @@ fn mix_clip(clip: &RtClip, block_start: u64, left: &mut [f32], right: &mut [f32]
         let i = (t - block_start) as usize;
         left[i] += l * g;
         right[i] += r * g;
+    }
+}
+
+/// Mixes a clip that follows the tempo, through its stretcher.
+fn mix_stretched(clip: &mut RtClip, block_start: u64, left: &mut [f32], right: &mut [f32]) {
+    let frames = left.len() as u64;
+    let from = clip.start.max(block_start);
+    let to = clip.end().min(block_start + frames);
+    if to <= from {
+        return;
+    }
+    let n = (to - from) as usize;
+    let Some(st) = clip.stretch.as_mut() else {
+        return;
+    };
+    let map = &st.map;
+    st.stretcher
+        .render(&clip.audio.channels, &|f| RtStretch::pos(map, f), from, n);
+    let (l, r) = (st.stretcher.output(0, n), st.stretcher.output(1, n));
+    let fade = clip.declick_frames as f32;
+    for i in 0..n {
+        let t = from + i as u64;
+        let in_clip = t - clip.start;
+        let mut g = clip.gain;
+        if clip.declick_frames > 0 {
+            let from_edge = in_clip.min(clip.len - 1 - in_clip) as f32;
+            if from_edge < fade {
+                g *= from_edge / fade;
+            }
+        }
+        let o = (t - block_start) as usize;
+        left[o] += l[i] * g;
+        right[o] += r[i] * g;
     }
 }
 

@@ -1,0 +1,10 @@
+[package]
+name = "daw-stretch"
+description = "Pitch-preserving time-stretching (Signalsmith Stretch)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[build-dependencies]
+cc = "1"

@@ -1,5 +1,6 @@
 // Markers and the loop range, as the UI reads them.
 
+import type { TempoMap } from "./tempo";
 import type { Id, LoopRange, Marker, ProjectJSON } from "./types";
 
 export type MarkerEntry = [Id, Marker];
@@ -43,11 +44,12 @@ export function validLoop(project: ProjectJSON): LoopRange | undefined {
  * The section around `tick`: from the marker at or before it to the next
  * one. Without a marker on one side, the bar edge on that side.
  */
-export function sectionAround(project: ProjectJSON, tick: number, ticksPerBar: number): LoopRange {
+export function sectionAround(project: ProjectJSON, tick: number, tempo: TempoMap): LoopRange {
   const sorted = sortedMarkers(project);
   const before = [...sorted].reverse().find(([, m]) => m.tick <= tick);
   const after = sorted.find(([, m]) => m.tick > tick);
-  const startTick = before ? before[1].tick : Math.floor(tick / ticksPerBar) * ticksPerBar;
-  const endTick = after ? after[1].tick : Math.floor(tick / ticksPerBar) * ticksPerBar + ticksPerBar;
+  const bar = tempo.barAt(Math.max(0, tick));
+  const startTick = before ? before[1].tick : bar.start;
+  const endTick = after ? after[1].tick : bar.start + bar.ticksPerBar;
   return { startTick: Math.max(0, startTick), endTick: Math.max(startTick + 1, endTick) };
 }

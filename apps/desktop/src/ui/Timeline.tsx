@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type * as Y from "yjs";
 import type { AssetStatus } from "../collab/useAssetSync";
 import { type Peer, peerPlayheadTick } from "../collab/presence";
-import { addMidiClip, moveClip, updateClip } from "../project/doc";
+import { addMidiClip, moveClip, setClipSourceBpm, setClipStretch, updateClip } from "../project/doc";
 import type { TempoMap } from "../project/tempo";
 import type { Clip, Id, Peaks, ProjectJSON, Track, TrackKind } from "../project/types";
 import { assetSeconds } from "../project/types";
@@ -27,6 +27,7 @@ import {
 } from "../project/automation";
 import { AutomationLane, LANE_HEIGHT } from "./AutomationLane";
 import { MarkerBar } from "./MarkerBar";
+import { TempoBar } from "./TempoBar";
 import { sortedMarkers, validLoop } from "../project/markers";
 import type { Comment } from "../project/notes";
 import { CommentPin } from "./CommentPin";
@@ -112,6 +113,57 @@ interface Drag {
 const EDGE_PX = 7;
 const MIN_CLIP_TICKS = 30;
 
+/** On a selected audio clip: follow the tempo, and the tempo it was played at. */
+function ClipStretchTools(p: {
+  stretch: Clip["stretch"];
+  onFollow(on: boolean): void;
+  onBpm(bpm: number): void;
+}) {
+  const [text, setText] = useState(p.stretch ? String(p.stretch.bpm) : "");
+  useEffect(() => setText(p.stretch ? String(p.stretch.bpm) : ""), [p.stretch]);
+  const commit = () => {
+    const n = Number(text);
+    if (p.stretch && n >= 20 && n <= 400 && n !== p.stretch.bpm) p.onBpm(n);
+    else setText(p.stretch ? String(p.stretch.bpm) : "");
+  };
+  return (
+    <div className="clip-tools" onPointerDown={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}>
+      <button
+        className={`toggle stretch${p.stretch ? " on" : ""}`}
+        onClick={() => p.onFollow(!p.stretch)}
+        aria-pressed={!!p.stretch}
+        title={
+          p.stretch
+            ? "Follows the tempo, stretched without changing pitch. Click to play at its own speed."
+            : "Follow the tempo: stretch this audio to stay in time when the tempo changes"
+        }
+      >
+        ⇿ Follow tempo
+      </button>
+      {p.stretch && (
+        <label title="The tempo this audio was played at">
+          at
+          <input
+            type="number"
+            min={20}
+            max={400}
+            step="0.01"
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            onBlur={commit}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+            }}
+            aria-label="Source tempo in BPM"
+          />
+          BPM
+        </label>
+      )}
+    </div>
+  );
+}
+
 export function Timeline(props: Props) {
   const { project, tempo, view, doc } = props;
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -172,11 +224,16 @@ export function Timeline(props: Props) {
 
   // ------------------------------------------------------------ dragging
 
+  /** Seconds of source per clip tick. */
+  function sourceSecsPerTick(clip: Clip): number {
+    return clip.stretch ? 60 / (clip.stretch.bpm * tpq) : tempo.secondsPerTickAt(clip.startTick);
+  }
+
   function sourceTicks(clip: Clip): number {
     if (clip.source.kind !== "audio") return Infinity;
     const asset = project.assets[clip.source.assetId];
     if (!asset) return Infinity;
-    return assetSeconds(asset) / tempo.secondsPerTickAt(clip.startTick);
+    return assetSeconds(asset) / sourceSecsPerTick(clip);
   }
 
   function beginDrag(e: React.PointerEvent, trackId: Id, clipId: Id, clip: Clip) {
@@ -354,7 +411,7 @@ export function Timeline(props: Props) {
     const asset = project.assets[clip.source.assetId];
     const x = tickToPx(view, clip.startTick);
     const w = Math.max(2, tickToPx(view, clip.lengthTicks));
-    const spt = tempo.secondsPerTickAt(clip.startTick);
+    const spt = sourceSecsPerTick(clip);
     const selected = props.selection?.clipId === clipId;
     const status = props.assetStatus.get(clip.source.assetId);
     const missing = status === "missing" || !asset;
@@ -374,10 +431,22 @@ export function Timeline(props: Props) {
         title={asset?.name}
       >
         <div className={`clip-label${waiting ? " waiting" : ""}`}>
+          {clip.stretch && !selected && (
+            <span className="stretch-badge" title={`Follows the tempo (played at ${clip.stretch.bpm} BPM)`}>
+              ⇿{" "}
+            </span>
+          )}
           {missing ? "⚠ missing: " : ""}
           {waiting ? (status === "downloading" ? "downloading… " : "waiting for audio… ") : ""}
           {asset?.name ?? "unknown audio"}
         </div>
+        {selected && !props.readOnly && (
+          <ClipStretchTools
+            stretch={clip.stretch}
+            onFollow={(on) => setClipStretch(doc, trackId, clipId, on)}
+            onBpm={(bpm) => setClipSourceBpm(doc, trackId, clipId, bpm)}
+          />
+        )}
         {selectedBy && <div className="peer-select-tag">{selectedBy.user.name}</div>}
         <Waveform
           peaks={props.peaks.get(clip.source.assetId)}
@@ -399,8 +468,10 @@ export function Timeline(props: Props) {
   const barStep = barPx >= 48 ? 1 : barPx >= 12 ? 4 : 16;
   const showBeats = tickToPx(view, tpq) >= 16;
   const marks: React.ReactNode[] = [];
-  for (let bar = 0; bar * perBar <= contentTicks; bar++) {
-    const x = tickToPx(view, bar * perBar);
+  // Bars follow time signature changes.
+  for (let bar = 0; tempo.barStart(bar) <= contentTicks; bar++) {
+    const start = tempo.barStart(bar);
+    const x = tickToPx(view, start);
     if (bar % barStep === 0) {
       marks.push(
         <div key={`b${bar}`} className="ruler-bar" style={{ left: x }}>
@@ -409,7 +480,9 @@ export function Timeline(props: Props) {
       );
     }
     if (showBeats) {
-      for (let b = tpq; b < perBar; b += tpq) {
+      const { ticksPerBar, timeSig } = tempo.barAt(start);
+      const beat = (tpq * 4) / Math.max(1, timeSig[1]);
+      for (let b = beat; b < ticksPerBar - 1; b += beat) {
         marks.push(
           <div key={`b${bar}-${b}`} className="ruler-beat" style={{ left: x + tickToPx(view, b) }} />,
         );
@@ -535,6 +608,7 @@ export function Timeline(props: Props) {
             >
               {pinsFor(null)}
             </MarkerBar>
+            <TempoBar doc={doc} tempo={tempo} view={view} width={contentWidth} readOnly={props.readOnly} />
             <div
               className="ruler"
               style={{ width: contentWidth, height: RULER_HEIGHT }}
@@ -590,9 +664,8 @@ export function Timeline(props: Props) {
                     if (track.kind !== "instrument") return;
                     // A one-bar MIDI clip where the bar starts.
                     const x = e.clientX - e.currentTarget.getBoundingClientRect().left;
-                    const bar = tempo.ticksPerBar();
-                    const start = Math.max(0, Math.floor(pxToTick(view, x) / bar) * bar);
-                    const clipId = addMidiClip(doc, trackId, start, bar);
+                    const at = tempo.barAt(Math.max(0, pxToTick(view, x)));
+                    const clipId = addMidiClip(doc, trackId, at.start, at.ticksPerBar);
                     props.onSelect({ trackId, clipId });
                     props.onOpenClip({ trackId, clipId });
                   }}

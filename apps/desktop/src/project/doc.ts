@@ -47,6 +47,7 @@ import {
   TICKS_PER_QUARTER,
 } from "./types";
 import { defaultParams } from "./devices";
+import { TempoMap } from "./tempo";
 import type { SlotAddress } from "./plugins";
 
 /** Transaction origin for this user's edits; the undo manager tracks it. */
@@ -300,13 +301,140 @@ export function setProjectName(doc: Y.Doc, name: string) {
 }
 
 /** Sets a single tempo for the whole song (milestone 1 has no tempo changes). */
+/** The song's tempo at the start (the toolbar edits the tempo at the playhead with `setTempoAt`). */
 export function setTempo(doc: Y.Doc, bpm: number) {
-  if (!(bpm >= 20 && bpm <= 400)) return;
+  setTempoAt(doc, 0, bpm);
+}
+
+export const MIN_BPM = 20;
+export const MAX_BPM = 400;
+
+const validBpm = (bpm: number) => bpm >= MIN_BPM && bpm <= MAX_BPM;
+const validSig = ([n, d]: [number, number]) =>
+  Number.isInteger(n) && n >= 1 && n <= 32 && [1, 2, 4, 8, 16, 32].includes(d);
+
+function currentTempo(doc: Y.Doc): TempoMap {
+  const pts = tempoMap(doc).toJSON() as TempoPoint[];
+  return new TempoMap(TICKS_PER_QUARTER, pts.length ? pts : DEFAULT_TEMPO);
+}
+
+/**
+ * Replaces the tempo map with `change(points)` (sorted, one per tick, the
+ * first at 0). Audio that doesn't follow the tempo keeps its speed: its
+ * clips stay where they start but get longer or shorter in ticks.
+ */
+function editTempo(doc: Y.Doc, change: (points: TempoPoint[]) => TempoPoint[]) {
   edit(doc, () => {
+    const before = currentTempo(doc);
+    const next = change(before.points.map((p) => ({ ...p })))
+      .filter((p) => validBpm(p.bpm) && validSig(p.timeSig))
+      .map((p) => ({ ...p, tick: Math.max(0, Math.round(p.tick)) }))
+      .sort((a, b) => a.tick - b.tick)
+      .filter((p, i, arr) => i === 0 || p.tick !== arr[i - 1].tick);
+    if (next.length === 0) return;
+    next[0] = { ...next[0], tick: 0 };
+    const after = new TempoMap(TICKS_PER_QUARTER, next);
+    for (const track of tracks(doc).values()) {
+      for (const c of clipsOf(track).values()) {
+        const clip = c.toJSON() as Clip;
+        if (clip.source.kind !== "audio" || clip.stretch) continue;
+        const startSecs = before.tickToSeconds(clip.startTick);
+        const durSecs = before.tickToSeconds(clip.startTick + clip.lengthTicks) - startSecs;
+        const offsetSecs = clip.offsetTicks * before.secondsPerTickAt(clip.startTick);
+        const length = Math.max(1, Math.round(after.secondsToTick(after.tickToSeconds(clip.startTick) + durSecs) - clip.startTick));
+        const offset = Math.round(offsetSecs / after.secondsPerTickAt(clip.startTick));
+        if (length !== clip.lengthTicks) c.set("lengthTicks", length);
+        if (offset !== clip.offsetTicks) c.set("offsetTicks", offset);
+      }
+    }
     const arr = tempoMap(doc);
-    const first = arr.get(0) ?? { tick: 0, bpm, timeSig: [4, 4] as [number, number] };
     arr.delete(0, arr.length);
-    arr.push([{ ...first, tick: 0, bpm }]);
+    arr.push(next);
+  });
+}
+
+/** Sets the tempo of the stretch the tick is in. */
+export function setTempoAt(doc: Y.Doc, tick: number, bpm: number) {
+  if (!validBpm(bpm)) return;
+  editTempo(doc, (pts) => {
+    let i = 0;
+    pts.forEach((p, j) => {
+      if (p.tick <= tick) i = j;
+    });
+    pts[i] = { ...pts[i], bpm };
+    return pts;
+  });
+}
+
+/** Adds a tempo or time signature change at `tick`, or edits the one there. */
+export function setTempoChange(doc: Y.Doc, tick: number, change: { bpm?: number; timeSig?: [number, number] }) {
+  if (change.bpm !== undefined && !validBpm(change.bpm)) return;
+  if (change.timeSig !== undefined && !validSig(change.timeSig)) return;
+  editTempo(doc, (pts) => {
+    const at = pts.find((p) => p.tick === tick);
+    if (at) {
+      Object.assign(at, change);
+      return pts;
+    }
+    const before = [...pts].reverse().find((p) => p.tick < tick) ?? pts[0];
+    return [...pts, { tick, bpm: change.bpm ?? before.bpm, timeSig: change.timeSig ?? before.timeSig }];
+  });
+}
+
+export function moveTempoChange(doc: Y.Doc, fromTick: number, toTick: number) {
+  if (fromTick === 0 || toTick <= 0) return;
+  editTempo(doc, (pts) => {
+    if (pts.some((p) => p.tick === toTick)) return pts;
+    return pts.map((p) => (p.tick === fromTick ? { ...p, tick: toTick } : p));
+  });
+}
+
+export function removeTempoChange(doc: Y.Doc, tick: number) {
+  if (tick === 0) return;
+  editTempo(doc, (pts) => pts.filter((p) => p.tick !== tick));
+}
+
+const sourceSecsPerTick = (bpm: number) => 60 / (bpm * TICKS_PER_QUARTER);
+
+/**
+ * Makes an audio clip follow the tempo (or play at its own speed again),
+ * covering the same audio. Turning it on assumes the audio was played at
+ * the tempo where the clip starts.
+ */
+export function setClipStretch(doc: Y.Doc, trackId: Id, clipId: Id, on: boolean) {
+  edit(doc, () => {
+    const c = clipsOf(trackMap(doc, trackId)).get(clipId);
+    if (!c) return;
+    const clip = c.toJSON() as Clip;
+    if (clip.source.kind !== "audio" || on === !!clip.stretch) return;
+    const tempo = currentTempo(doc);
+    if (on) {
+      c.set("stretch", { bpm: Math.round(tempo.bpmAt(clip.startTick) * 1000) / 1000 });
+      return;
+    }
+    const spt = sourceSecsPerTick(clip.stretch!.bpm);
+    const startSecs = tempo.tickToSeconds(clip.startTick);
+    const end = tempo.secondsToTick(startSecs + clip.lengthTicks * spt);
+    c.set("lengthTicks", Math.max(1, Math.round(end - clip.startTick)));
+    c.set("offsetTicks", Math.round((clip.offsetTicks * spt) / tempo.secondsPerTickAt(clip.startTick)));
+    c.delete("stretch");
+  });
+}
+
+/**
+ * Says what tempo a following clip's audio was played at. The clip keeps
+ * the same audio, so its length in ticks scales.
+ */
+export function setClipSourceBpm(doc: Y.Doc, trackId: Id, clipId: Id, bpm: number) {
+  if (!validBpm(bpm)) return;
+  edit(doc, () => {
+    const c = clipsOf(trackMap(doc, trackId)).get(clipId);
+    const clip = c?.toJSON() as Clip | undefined;
+    if (!c || !clip?.stretch || clip.stretch.bpm === bpm) return;
+    const k = bpm / clip.stretch.bpm;
+    c.set("lengthTicks", Math.max(1, Math.round(clip.lengthTicks * k)));
+    c.set("offsetTicks", Math.round(clip.offsetTicks * k));
+    c.set("stretch", { bpm });
   });
 }
 

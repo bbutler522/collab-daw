@@ -37,7 +37,9 @@ pub type Id = String;
 /// 5: automation (`Track::automation`, `Master::automation`). Optional.
 /// 6: markers and the loop range (`Project::markers`, `Project::loop_range`).
 /// Optional.
-pub const SCHEMA_VERSION: u32 = 6;
+/// 7: tempo changes in the UI and audio that follows the tempo
+/// (`Clip::stretch`). Optional.
+pub const SCHEMA_VERSION: u32 = 7;
 pub const TICKS_PER_QUARTER: u32 = 960;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -312,6 +314,20 @@ pub struct Clip {
     pub offset_ticks: i64,
     pub gain_db: f32,
     pub source: ClipSource,
+    /// Audio only: follow the song's tempo, time-stretched without changing
+    /// pitch. Without it the audio plays at its own speed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stretch: Option<Stretch>,
+}
+
+/// How an audio clip follows the tempo.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Stretch {
+    /// The tempo the audio was played at. A tick of the clip is a tick at
+    /// this tempo in the source, so `offset_ticks` and `length_ticks` count
+    /// source time at this tempo.
+    pub bpm: f64,
 }
 
 impl Clip {

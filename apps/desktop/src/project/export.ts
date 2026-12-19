@@ -105,10 +105,9 @@ export function rangeFor(
     return { startTick: loop.startTick, endTick: loop.endTick, tail: false };
   }
   if (s.range !== "bars") return { startTick: 0, endTick: null, tail: true };
-  const perBar = tempo.ticksPerBar();
   const from = Math.max(1, Math.floor(s.fromBar));
   const to = Math.max(from + 1, Math.floor(s.toBar));
-  return { startTick: (from - 1) * perBar, endTick: (to - 1) * perBar, tail: false };
+  return { startTick: tempo.barStart(from - 1), endTick: tempo.barStart(to - 1), tail: false };
 }
 
 /** A file-system-safe name. Mirrors `safe_file_name`. */

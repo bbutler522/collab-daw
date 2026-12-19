@@ -59,6 +59,7 @@ fn instrument_track(notes: &[(f32, i64, i64)]) -> Track {
             offset_ticks: 0,
             gain_db: 0.0,
             source: ClipSource::Midi { notes },
+            stretch: None,
         },
     );
     t
@@ -505,4 +506,84 @@ fn built_in_effect_and_synth_parameters_follow_automation() {
     p.tracks.insert("k".into(), k);
     let arr = Arrangement::compile(&p, &HashMap::new(), 1000, None, &crate::plugins::NoPlugins);
     assert_eq!(arr.tracks[0].instrument_autos.len(), 1);
+}
+
+/// A 440 Hz sine asset at 48 kHz, `secs` long, as asset "a".
+fn sine_engine(p: &Project, secs: f64) -> (Engine, Renderer) {
+    let rate = 48_000;
+    let n = (secs * f64::from(rate)) as usize;
+    let sine = (0..n)
+        .map(|i| (std::f64::consts::TAU * 440.0 * i as f64 / f64::from(rate)).sin() as f32 * 0.5)
+        .collect();
+    let (mut engine, renderer) = Engine::new(rate);
+    engine.insert_asset(
+        "a".into(),
+        std::sync::Arc::new(crate::AudioData::new(rate, vec![sine])),
+    );
+    engine.set_project(p).unwrap();
+    (engine, renderer)
+}
+
+fn rising_zero_crossings(x: &[f32]) -> f64 {
+    // Interleaved stereo: look at the left channel only.
+    let n = x.iter().step_by(2).copied().collect::<Vec<f32>>();
+    let c = n.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+    c as f64 / (n.len() as f64 / 48_000.0)
+}
+
+#[test]
+fn stretched_clips_follow_the_tempo_and_keep_their_pitch() {
+    // A 2 s source recorded at 60 BPM is 2 beats. At 120 BPM the clip's
+    // 2 beats last 1 s, so the source plays twice as fast, same pitch.
+    let mut p = project_with_clip(0, 1920, 0);
+    p.assets.get_mut("a").unwrap().sample_rate = 48_000;
+    p.tracks
+        .get_mut("t")
+        .unwrap()
+        .clips
+        .get_mut("c")
+        .unwrap()
+        .stretch = Some(daw_model::Stretch { bpm: 60.0 });
+    let (mut engine, mut r) = sine_engine(&p, 2.0);
+    engine.play().unwrap();
+    let mut out = Vec::new();
+    for _ in 0..30 {
+        out.extend(render(&mut r, 2000));
+    }
+    let frames = out.len() / 2;
+    let body = &out[2 * 9_600..2 * 38_400];
+    let hz = rising_zero_crossings(body);
+    assert!((hz - 440.0).abs() < 10.0, "pitch {hz}");
+    let rms = (body.iter().map(|x| x * x).sum::<f32>() / body.len() as f32).sqrt();
+    assert!(rms > 0.25, "level {rms}");
+    // The clip ends after 1 s (48,000 frames), not 2.
+    let tail = &out[2 * 49_000..2 * frames.min(56_000)];
+    assert!(tail.iter().all(|x| x.abs() < 1e-3), "silent after the clip");
+}
+
+#[test]
+fn unstretched_clips_keep_their_speed() {
+    let mut p = project_with_clip(0, 1920, 0);
+    p.assets.get_mut("a").unwrap().sample_rate = 48_000;
+    let (mut engine, mut r) = sine_engine(&p, 2.0);
+    engine.play().unwrap();
+    let out = render(&mut r, 2000);
+    let hz = rising_zero_crossings(&out[200..]);
+    assert!((hz - 440.0).abs() < 30.0, "pitch {hz}");
+    // Seeking inside a stretched clip lines the stretch up again.
+    p.tracks
+        .get_mut("t")
+        .unwrap()
+        .clips
+        .get_mut("c")
+        .unwrap()
+        .stretch = Some(daw_model::Stretch { bpm: 120.0 });
+    engine.set_project(&p).unwrap();
+    engine.seek_frames(24_000).unwrap();
+    let mut out = Vec::new();
+    for _ in 0..4 {
+        out.extend(render(&mut r, 2000));
+    }
+    let hz = rising_zero_crossings(&out[2 * 1000..]);
+    assert!((hz - 440.0).abs() < 10.0, "pitch after seek {hz}");
 }

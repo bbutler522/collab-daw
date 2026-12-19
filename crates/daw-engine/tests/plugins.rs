@@ -94,6 +94,7 @@ fn dc_project(inserts: Vec<(&str, Insert)>) -> Project {
             source: ClipSource::Audio {
                 asset_id: "dc".into(),
             },
+            stretch: None,
         },
     );
     for (id, ins) in inserts {
@@ -130,6 +131,7 @@ fn synth_project(params: &[(&str, f64)]) -> Project {
             offset_ticks: 0,
             gain_db: 0.0,
             source: ClipSource::Midi { notes },
+            stretch: None,
         },
     );
     p.tracks.insert("k".into(), t);
