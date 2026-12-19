@@ -525,11 +525,9 @@ fn sine_engine(p: &Project, secs: f64) -> (Engine, Renderer) {
 }
 
 fn rising_zero_crossings(x: &[f32]) -> f64 {
-    let n = x.chunks_exact(2).collect::<Vec<_>>();
-    let c = n
-        .windows(2)
-        .filter(|w| w[0][0] < 0.0 && w[1][0] >= 0.0)
-        .count();
+    // Interleaved stereo: look at the left channel only.
+    let n = x.iter().step_by(2).copied().collect::<Vec<f32>>();
+    let c = n.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
     c as f64 / (n.len() as f64 / 48_000.0)
 }
 
